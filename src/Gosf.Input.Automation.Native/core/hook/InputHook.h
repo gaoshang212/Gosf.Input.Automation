@@ -2,6 +2,7 @@
 #define GOSF_HOOK_INPUT_HOOK_H_
 
 #include "../base/AutomationModes.h"
+#include <atomic>
 
 namespace gosf::hook {
 
@@ -16,10 +17,12 @@ struct MouseState {
 class InputHook {
   public:
     // 远端目标窗口，只在被注入进程内使用。
-    static HWND input_hwnd;
-    static bool is_hooked;
+    static std::atomic<HWND> input_hwnd;
+    static std::atomic<bool> is_hooked;
 
     static int setup(HWND hwnd_);
+    static bool boundTo(HWND hwnd);
+    static int switchTarget(HWND from, HWND to);
     static int release();
     static int lockInput(int lock);
     static bool mouseLocked();

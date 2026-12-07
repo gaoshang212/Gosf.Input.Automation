@@ -48,6 +48,8 @@ input.UnbindWindow(); // Dispose 也会释放绑定资源
 
 前台和后台可以混合使用，例如 `BindWindow(hwnd, MouseMode.Foreground, KeyboardMode.WindowMessage)`。未绑定的新会话默认使用前台输入，前台输入作用于当前桌面，键盘输入会进入实际拥有焦点的窗口，不会自动激活绑定窗口。
 
+在两次输入操作之间调用 `input.SwitchWindow(otherHwnd)`，可以切换到同一目标进程中的另一扇窗口。新句柄同时用作显示窗口和输入窗口。会话保留键鼠模式，并复用已安装的 DirectInput Hook。切换前请先松开会话按住的键和鼠标按钮。若其他会话正在共享当前 DirectInput Hook，切换到另一窗口会返回 `false`。
+
 键盘组合键可调用 `KeyDown("ctrl")`、`KeyPress("a")`、`KeyUp("ctrl")`，名称参见 [op 按键表](https://github.com/WallBreaker2/op/wiki/keypad)。`IsKeyDown` 和 `WaitForKey` 在普通/窗口消息模式查询系统前台状态，在 DX 模式查询当前会话模拟的按键状态。`WaitForKey` 返回按下的虚拟键码，超时返回 0；按键码为 0 表示任意键，超时为 0 表示立即检查。`SetMouseDelay` 和 `SetKeyboardDelay` 是 op 后端的进程级设置，会影响同进程的其他会话。
 
 ## 后台模式限制
@@ -57,7 +59,7 @@ input.UnbindWindow(); // Dispose 也会释放绑定资源
 - 绑定当前进程内的窗口时直接调用 Hook 导出接口。原生模块保留到进程退出；成功解绑仍会移除 Hook。
 - WPF 请同时使用 `MouseMode.DirectInput` 和 `KeyboardMode.DirectInput`。绑定 `HwndWrapper[` 窗口时，自动启用目标 UI 线程的鼠标位置、焦点、鼠标捕获和键盘状态 Hook，再通过正常窗口消息进入 WPF 输入管线。没有使用 UI Automation、反射调用控件方法或直接修改控件值，也没有引入 EasyHook。`WindowMessage` 模式没有这些状态模拟，不能据此保证 WPF 响应。
 - WPF 适配已在本机 .NET 8 的 x86/x64 独立进程验证普通 Button、TextBox、Slider、ScrollViewer。需要 Windows 10 1607 或更新版本；按键转字符使用 `ToUnicodeEx` 的不修改系统键盘缓冲区选项。支持普通按键、Shift/Ctrl 和直接 Unicode 文本；IME 组合输入、死键、AltGr、系统快捷键尚未支持或验证。跨 HWND 弹出菜单、HwndHost、多个 UI 线程、最小化/隐藏窗口及其他 WPF 版本尚未验证。
-- WPF Hook 在绑定期间为目标 UI 线程维护独立输入状态，会屏蔽目标窗口收到的真实鼠标消息以防模拟位置被覆盖；不适合同时手动操作同一目标窗口。解绑会在目标线程同步取消虚拟捕获、清理焦点，再移除 Hook。它仍是软件模拟，并不保证目标无法辨别输入来源。
+- WPF Hook 在绑定期间会屏蔽目标窗口收到的真实鼠标消息，不适合同时手动操作同一目标窗口。WPF 会在两次输入消息之间检查鼠标指向哪个控件，因此模拟输入生效时，同一 UI 线程上的其他窗口也可能读到模拟坐标。拖动时，该线程可以查到虚拟鼠标捕获，直到拖动结束。切换目标和解绑都会清理旧窗口的虚拟捕获与焦点。它仍是软件模拟，并不保证目标无法辨别输入来源。
 - 虚拟输入期间不支持 WPF OLE 拖放（`DragDrop.DoDragDrop`）。此类调用会被取消，触发它的输入返回 `false`；同窗口内的普通鼠标拖动仍可使用。
 - `UnbindWindow()` 返回 `false` 时，应保留会话并重试解绑。清理未完成时拒绝鼠标和键盘操作；清理成功后恢复默认前台输入后端。
 - x86 输入 Hook 的导出名称通过原生项目的 `hook-exports-x86.def` 提供，供 DX 模式解析。

@@ -20,12 +20,14 @@ internal static class Program
         try
         {
             var ready = await ReadSnapshot(target);
+            var second = await Snapshot(target, second: true);
             using var input = new InputSession();
             Bind(input, ready);
             await ExerciseKeyboard(input, target, ready);
-            await ExerciseMouse(input, target, ready);
+            await ExerciseMouse(input, target, ready, second);
+            await ExerciseSwitch(input, target, ready, second);
             await ExerciseCleanup(input, target, ready);
-            Console.WriteLine("PASS: background WPF click, keys, modifiers, drag, wheel and rebind.");
+            Console.WriteLine("PASS: background WPF click, keys, modifiers, drag, wheel, target switching and rebind.");
             return 0;
         }
         finally { await StopTarget(target); }
@@ -68,16 +70,62 @@ internal static class Program
         Check((await Snapshot(target)).Text == "后台🙂", "Ctrl+A selection / Unicode replacement failed");
     }
 
-    private static async Task ExerciseMouse(InputSession input, Process target, TargetSnapshot ready)
+    private static async Task ExerciseMouse(InputSession input, Process target, TargetSnapshot ready, TargetSnapshot second)
     {
         Check(input.MoveTo(ready.Thumb.X, ready.Thumb.Y) && input.MouseDown(MouseButton.Left), "drag start failed");
-        Check((await Snapshot(target)).Captured, "slider did not capture mouse");
+        var held = await Snapshot(target);
+        Check(held.Cursor == ready.Thumb, $"dispatcher read cursor {held.Cursor} between drag messages, expected {ready.Thumb}");
+        Check(held.Captured, "slider did not capture mouse");
+        Check(!input.SwitchWindow((nint)second.Hwnd) && input.BoundWindow == (nint)ready.Hwnd,
+            "switch split a drag between windows");
         Check(input.MoveBy(70, 0) && input.MouseUp(MouseButton.Left), "drag end failed");
         var dragged = await Snapshot(target);
         Check(dragged.SliderValue > ready.SliderValue + 5 && !dragged.Captured, "slider drag/capture release failed");
         Check(input.MoveTo(ready.Scroll.X, ready.Scroll.Y) && input.Scroll(-120), "wheel API failed");
         var scrolled = await Snapshot(target);
         Check(scrolled.WheelEvents > 0 && scrolled.ScrollOffset > 0, "ScrollViewer did not scroll");
+    }
+
+    private static async Task ExerciseSwitch(InputSession input, Process target, TargetSnapshot first, TargetSnapshot second)
+    {
+        var a = (nint)first.Hwnd;
+        var b = (nint)second.Hwnd;
+        using (var shared = new InputSession())
+        {
+            Bind(shared, first);
+            Check(!input.SwitchWindow(b) && input.BoundWindow == a && shared.BoundWindow == a,
+                "switch redirected a shared binding");
+            Check(shared.UnbindWindow(), "shared unbind failed");
+        }
+
+        Click(input, first.TextBox);
+        Check(input.KeyDown("shift"), "could not hold Shift before switch");
+        Check(!input.SwitchWindow(b) && input.BoundWindow == a, "switch split a key press between windows");
+        Check(input.KeyUp("shift"), "could not release Shift on first window");
+        var before = await Snapshot(target);
+        Check(before.KeyboardFocused, "first window did not receive keyboard focus before switching");
+        Check(before.ThreadActiveWindow == second.ThreadActiveWindow,
+            "dispatcher saw the first virtual active window outside input dispatch");
+
+        Check(input.SwitchWindow(b) && input.BoundWindow == b, "switch to second window failed");
+        var released = await Snapshot(target);
+        Check(!released.KeyboardFocused && !released.Captured, "first window kept focus/capture during switch");
+        Click(input, second.Button);
+        Click(input, second.TextBox);
+        Check(input.KeyPress(0x42), "could not send B key to second window");
+        var changed = await Snapshot(target, second: true);
+        var previous = await Snapshot(target);
+        Check(changed.Clicks == 1 && changed.Text == "b", "second window did not receive click and lowercase b");
+        Check(previous.Clicks == before.Clicks && previous.Text == before.Text, "first window received input for second window");
+        Check(changed.ThreadActiveWindow == second.ThreadActiveWindow && previous.ThreadActiveWindow == second.ThreadActiveWindow,
+            "dispatcher saw the second virtual active window outside input dispatch");
+
+        Check(input.SwitchWindow(a) && input.BoundWindow == a, "switch back to first window failed");
+        Click(input, first.TextBox);
+        Check(input.TypeText("回"), "could not type into first window after switching back");
+        Check((await Snapshot(target)).Text.Contains('回'), "first window did not receive text after switching back");
+        var inactive = await Snapshot(target, second: true);
+        Check(inactive.Text == "b" && !inactive.KeyboardFocused && !inactive.Captured, "second window kept input after switching back");
     }
 
     private static async Task ExerciseCleanup(InputSession input, Process target, TargetSnapshot ready)
@@ -87,7 +135,7 @@ internal static class Program
         Check((await Snapshot(target)).Captured, "button capture missing before unbind");
         Check(input.UnbindWindow(), "unbind failed");
         var released = await Snapshot(target);
-        Check(!released.Captured && !released.KeyboardFocused && released.Clicks == 1, "unbind did not cancel input cleanly");
+        Check(!released.ThreadHasFocusOrCapture && released.Clicks == 1, "unbind did not cancel input cleanly");
         await Task.Delay(1000);
         await Snapshot(target);
         Bind(input, ready);
@@ -98,7 +146,7 @@ internal static class Program
         Check(rebound.Text.Contains('c') && !rebound.Text.Contains('C'), "rebind retained Shift or lost keyboard input");
         Check(input.UnbindWindow(), "final unbind failed");
         var final = await Snapshot(target);
-        Check(!final.Captured && !final.KeyboardFocused, "final cleanup failed");
+        Check(!final.ThreadHasFocusOrCapture, "final cleanup failed");
     }
 
     private static void Click(InputSession input, TargetPoint point)
@@ -106,10 +154,10 @@ internal static class Program
         Check(input.MoveTo(point.X, point.Y) && input.Click(MouseButton.Left), "click API failed");
     }
 
-    private static async Task<TargetSnapshot> Snapshot(Process target)
+    private static async Task<TargetSnapshot> Snapshot(Process target, bool second = false)
     {
         await Task.Delay(100);
-        await target.StandardInput.WriteLineAsync("snapshot");
+        await target.StandardInput.WriteLineAsync(second ? "snapshot second" : "snapshot");
         await target.StandardInput.FlushAsync();
         var snapshot = await ReadSnapshot(target);
         Console.WriteLine(JsonSerializer.Serialize(snapshot));

@@ -48,6 +48,8 @@ Bound coordinates generally refer to the input window's client area. Unbound for
 
 Use `BindWindow(displayHwnd, inputHwnd, ...)` when a child window receives input. `BoundWindow` returns the display handle. Foreground and background modes can be mixed. Foreground keyboard input goes to the focused window; binding does not activate it.
 
+Use `input.SwitchWindow(otherHwnd)` between input operations to switch to another window in the same target process. The new handle becomes both the display and input window. The session keeps its mouse and keyboard modes and reuses its installed DirectInput hooks. Release held keys and mouse buttons before switching. A switch to another window returns `false` while another session shares the current DirectInput hook.
+
 For shortcuts, use `KeyDown("ctrl")`, `KeyPress("a")`, and `KeyUp("ctrl")`. See the upstream [key names](https://github.com/WallBreaker2/op/wiki/keypad). `IsKeyDown` and `WaitForKey` query foreground system state in normal/window-message modes and simulated session state in DirectInput mode. `WaitForKey` returns the virtual-key code or 0 on timeout; key 0 means any key, and timeout 0 checks immediately. Delay settings affect all sessions in the process.
 
 ## Compatibility and limitations
@@ -57,7 +59,7 @@ For shortcuts, use `KeyDown("ctrl")`, `KeyPress("a")`, and `KeyUp("ctrl")`. See 
 - Binding to a window in the current process calls the hook exports directly. The native module remains loaded until process exit; successful unbinding still removes the hooks.
 - For WPF, use both `MouseMode.DirectInput` and `KeyboardMode.DirectInput`. On `HwndWrapper[` windows, hooks emulate mouse position, focus, capture, and keyboard state on the target UI thread. Input enters the normal WPF message pipeline.
 - Local WPF validation covers .NET 8 x86/x64 Button, TextBox, Slider, and ScrollViewer controls. WPF support requires Windows 10 1607 or later. Ordinary keys, Shift/Ctrl, and Unicode text are covered. IME composition, dead keys, AltGr, system shortcuts, cross-HWND popups, HwndHost, multiple UI threads, hidden/minimized windows, and other WPF versions are not supported or have not been validated.
-- WPF hooks suppress real mouse messages to the target while bound. Avoid manually interacting with the same window during automation. Unbinding clears virtual capture and focus before removing hooks.
+- WPF hooks suppress real mouse messages to the target while bound. Avoid manually interacting with the same window during automation. WPF can check which control is under the pointer between input messages, so other windows on the same UI thread can also read the simulated cursor position while virtual input is active. The thread can see virtual mouse capture until the drag ends. Switching targets and unbinding both clear the old window's virtual capture and focus.
 - WPF OLE drag-and-drop (`DragDrop.DoDragDrop`) is unsupported during virtual input. Such calls are cancelled and the triggering input returns `false`; ordinary mouse dragging within a window remains available.
 - If `UnbindWindow()` returns `false`, retain the session and retry unbinding. Mouse and keyboard operations are rejected while cleanup is pending; successful cleanup restores the default foreground backends.
 - Windows integrity levels restrict input and messages sent to elevated windows. Run at a suitable permission level. See [PostMessage](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-postmessagew) and [SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput).

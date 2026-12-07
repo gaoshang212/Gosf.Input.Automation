@@ -2,6 +2,7 @@
 #include "../base/Environment.h"
 #include "../base/Utils.h"
 #include "InputHook.h"
+#include <mutex>
 
 using gosf::hook::InputHook;
 
@@ -9,6 +10,7 @@ namespace {
 
 int g_ref_count = 0;
 int g_input_ref_count = 0;
+std::mutex g_lifecycleMutex;
 
 void release_module_if_idle() {
     // The module may be owned by an in-process P/Invoke loader. Releasing hooks
@@ -19,6 +21,8 @@ void release_module_if_idle() {
 } // namespace
 
 long __stdcall SetInputHook(HWND hwnd_, int) {
+    std::unique_lock<std::mutex> guard(g_lifecycleMutex, std::try_to_lock);
+    if (!guard.owns_lock()) return 0;
     int ret = 0;
     if (!InputHook::is_hooked) {
         ret = InputHook::setup(hwnd_);
@@ -27,7 +31,7 @@ long __stdcall SetInputHook(HWND hwnd_, int) {
             g_ref_count++;
             g_input_ref_count = 1;
         }
-    } else if (InputHook::input_hwnd == hwnd_) {
+    } else if (InputHook::boundTo(hwnd_)) {
         // 鼠标和键盘 dx 共用一个远端 Hook，等双方都释放后再卸载。
         g_input_ref_count++;
         ret = 1;
@@ -35,7 +39,17 @@ long __stdcall SetInputHook(HWND hwnd_, int) {
     return ret;
 }
 
+long __stdcall SwitchInputHook(HWND from, HWND to) {
+    std::unique_lock<std::mutex> guard(g_lifecycleMutex, std::try_to_lock);
+    if (!guard.owns_lock() || !InputHook::is_hooked) return 0;
+    if (from == to && InputHook::boundTo(from)) return 2;
+    if (g_input_ref_count != 1) return 0;
+    return InputHook::switchTarget(from, to);
+}
+
 long __stdcall ReleaseInputHook() {
+    std::unique_lock<std::mutex> guard(g_lifecycleMutex, std::try_to_lock);
+    if (!guard.owns_lock()) return 0;
     if (InputHook::is_hooked && g_input_ref_count > 0 && --g_input_ref_count == 0) {
         if (!InputHook::release()) { ++g_input_ref_count; return 0; }
         InputHook::is_hooked = false;

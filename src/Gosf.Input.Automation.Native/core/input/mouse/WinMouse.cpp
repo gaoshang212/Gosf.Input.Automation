@@ -210,11 +210,15 @@ WinMouse::~WinMouse() {
 }
 
 long WinMouse::Bind(HWND h, int mode) {
-    _hwnd = h;
+    SetTarget(h);
     _mode = mode;
-    _x = _y = 0;
     _button_state = 0;
     return 1;
+}
+
+void WinMouse::SetTarget(HWND target) {
+    _hwnd = target;
+    _x = _y = 0;
 }
 
 long WinMouse::UnBind() {
@@ -332,7 +336,22 @@ long WinMouse::send_input_mouse(DWORD flags, DWORD mouse_data, bool sync_cursor)
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = flags;
     input.mi.mouseData = mouse_data;
-    return ::SendInput(1, &input, sizeof(INPUT)) > 0 ? 1 : 0;
+    if (::SendInput(1, &input, sizeof(INPUT)) != 1) return 0;
+    switch (flags) {
+    case MOUSEEVENTF_LEFTDOWN: case MOUSEEVENTF_LEFTUP:
+        set_button_state(MK_LBUTTON, flags == MOUSEEVENTF_LEFTDOWN);
+        break;
+    case MOUSEEVENTF_RIGHTDOWN: case MOUSEEVENTF_RIGHTUP:
+        set_button_state(MK_RBUTTON, flags == MOUSEEVENTF_RIGHTDOWN);
+        break;
+    case MOUSEEVENTF_MIDDLEDOWN: case MOUSEEVENTF_MIDDLEUP:
+        set_button_state(MK_MBUTTON, flags == MOUSEEVENTF_MIDDLEDOWN);
+        break;
+    case MOUSEEVENTF_XDOWN: case MOUSEEVENTF_XUP:
+        set_button_state(mouse_data == XBUTTON1 ? MK_XBUTTON1 : MK_XBUTTON2, flags == MOUSEEVENTF_XDOWN);
+        break;
+    }
+    return 1;
 }
 
 long WinMouse::send_input_click(DWORD down_flags, DWORD up_flags, DWORD mouse_data, long delay) {

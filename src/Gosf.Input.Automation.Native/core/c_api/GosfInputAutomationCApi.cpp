@@ -125,6 +125,12 @@ int GOSF_CALL GosfBindWindowEx(gosf_handle handle, intptr_t display_hwnd, intptr
     });
 }
 
+int GOSF_CALL GosfSwitchTarget(gosf_handle handle, intptr_t hwnd) {
+    return call_ret(handle, [&](gosf::AutomationCore &core, long *ret) {
+        core.SwitchTarget(static_cast<LONG_PTR>(hwnd), ret);
+    });
+}
+
 int GOSF_CALL GosfUnBindWindow(gosf_handle handle) {
     return call_ret(handle, [](gosf::AutomationCore &core, long *ret) { core.UnBindWindow(ret); });
 }

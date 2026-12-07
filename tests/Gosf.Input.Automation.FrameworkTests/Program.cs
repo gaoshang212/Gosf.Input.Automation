@@ -67,6 +67,8 @@ internal static class Program
         MouseMode mouse, KeyboardMode keyboard)
     {
         Check(input.BindWindow(window, mouse, keyboard), "Window binding failed.");
+        Check(input.SwitchWindow(window) && input.IsBound && input.BoundWindow == window,
+            "Switching to the bound window failed.");
         Check(input.MoveTo(20, 30) && input.Click(MouseButton.Left), "Mouse input failed.");
         Check(ReadTargetLine(target) == "click", "Target did not receive click.");
         Check(input.TypeText("中"), "Unicode input failed.");

@@ -48,6 +48,7 @@ KeyboardBackend::~KeyboardBackend() {
 long KeyboardBackend::UnBind() {
     _hwnd = NULL;
     _mode = 0;
+    _keys.reset();
     return 1;
 }
 

@@ -35,6 +35,14 @@ public sealed class InputSession : IDisposable
         return NativeMethods.GosfBindWindowEx(handle, displayWindow, inputWindow, "normal", MouseModeName(mouse), KeyboardModeName(keyboard), 0) == 1;
     }
 
+    /// <summary>Switches both bound windows to the given handle in the current target process, preserving the input modes.</summary>
+    /// <remarks>Release held keys and mouse buttons before switching. A shared DirectInput hook can switch after the other sessions unbind.</remarks>
+    public bool SwitchWindow(nint window)
+    {
+        if (window == 0) throw new ArgumentException("A target window handle is required.", nameof(window));
+        return NativeMethods.GosfSwitchTarget(handle, window) == 1;
+    }
+
     public bool UnbindWindow() => NativeMethods.GosfUnBindWindow(handle) == 1;
 
     public bool LockInput(InputLock mode)

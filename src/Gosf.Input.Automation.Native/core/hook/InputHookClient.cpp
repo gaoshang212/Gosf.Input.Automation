@@ -1,10 +1,10 @@
 #include "InputHookClient.h"
+#include "../base/WindowProcess.h"
 #include "../base/AutomationModes.h"
 #include "../base/Utils.h"
 #include "../base/Environment.h"
 #include "HookModule.h"
 #include "HookExport.h"
-#include "InputHook.h"
 #include "BlackBone/Process/Process.h"
 #include "BlackBone/Process/RPC/RemoteFunction.hpp"
 #include <mutex>
@@ -12,19 +12,21 @@
 
 namespace {
 
+struct HookBinding {
+    gosf::WindowProcess process;
+    long refs = 0;
+    bool switching = false;
+};
+
 std::mutex g_mutex;
-std::unordered_map<HWND, long> g_bind_refs;
+std::unordered_map<HWND, HookBinding> g_bind_refs;
 
 std::wstring resolve_hook_dll(blackbone::Process &proc) {
-    const BOOL target_is64 = proc.modules().GetMainModule()->type == blackbone::eModType::mt_mod64;
-    return gosf::hook::ResolveHookModuleName(target_is64 != FALSE);
+    const auto module = proc.modules().GetMainModule();
+    return module ? gosf::hook::ResolveHookModuleName(module->type == blackbone::eModType::mt_mod64) : L"";
 }
 
-long call_set_input_hook(HWND hwnd, int mode) {
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0)
-        return 0;
+long call_set_input_hook(HWND hwnd, int mode, DWORD pid) {
     if (pid == ::GetCurrentProcessId()) return ::SetInputHook(hwnd, mode);
 
     blackbone::Process proc;
@@ -36,6 +38,7 @@ long call_set_input_hook(HWND hwnd, int mode) {
 
     long ret = 0;
     const std::wstring dll_name = resolve_hook_dll(proc);
+    if (dll_name.empty()) return 0;
     bool injected = proc.modules().GetModule(dll_name) != nullptr;
     if (!injected) {
         const std::wstring dll_path = RuntimeEnvironment::getBasePath() + L"\\" + dll_name;
@@ -66,13 +69,8 @@ long call_set_input_hook(HWND hwnd, int mode) {
     return ret;
 }
 
-long call_release_input_hook(HWND hwnd) {
-    if (gosf::hook::InputHook::is_hooked && gosf::hook::InputHook::input_hwnd == hwnd)
-        return ::ReleaseInputHook();
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0)
-        return 0;
+long call_release_input_hook(HWND hwnd, DWORD pid) {
+    if (pid == ::GetCurrentProcessId()) return ::ReleaseInputHook();
 
     blackbone::Process proc;
     const NTSTATUS status = proc.Attach(pid);
@@ -83,6 +81,7 @@ long call_release_input_hook(HWND hwnd) {
 
     long ret = 0;
     const std::wstring dll_name = resolve_hook_dll(proc);
+    if (dll_name.empty()) return 0;
     using release_input_hook_t = long(__stdcall *)();
     auto remote = blackbone::MakeRemoteFunction<release_input_hook_t>(proc, dll_name, "ReleaseInputHook");
     if (remote) {
@@ -96,13 +95,22 @@ long call_release_input_hook(HWND hwnd) {
     return ret;
 }
 
-long call_set_input_lock(HWND hwnd, int lock) {
-    if (gosf::hook::InputHook::is_hooked && gosf::hook::InputHook::input_hwnd == hwnd)
-        return ::SetInputLock(lock);
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0)
-        return 0;
+long call_switch_input_hook(HWND from, HWND to, DWORD pid) {
+    if (pid == ::GetCurrentProcessId()) return ::SwitchInputHook(from, to);
+
+    blackbone::Process proc;
+    if (!NT_SUCCESS(proc.Attach(pid))) return 0;
+    const std::wstring dll_name = resolve_hook_dll(proc);
+    if (dll_name.empty()) return 0;
+    using switch_input_hook_t = long(__stdcall *)(HWND, HWND);
+    auto remote = blackbone::MakeRemoteFunction<switch_input_hook_t>(proc, dll_name, "SwitchInputHook");
+    const long result = remote ? remote(from, to).result(0) : 0;
+    proc.Detach();
+    return result;
+}
+
+long call_set_input_lock(HWND hwnd, int lock, DWORD pid) {
+    if (pid == ::GetCurrentProcessId()) return ::SetInputLock(lock);
 
     blackbone::Process proc;
     const NTSTATUS status = proc.Attach(pid);
@@ -113,6 +121,7 @@ long call_set_input_lock(HWND hwnd, int lock) {
 
     long ret = 0;
     const std::wstring dll_name = resolve_hook_dll(proc);
+    if (dll_name.empty()) return 0;
     using set_input_lock_t = long(__stdcall *)(int);
     auto remote = blackbone::MakeRemoteFunction<set_input_lock_t>(proc, dll_name, "SetInputLock");
     if (remote) {
@@ -126,12 +135,7 @@ long call_set_input_lock(HWND hwnd, int lock) {
     return ret;
 }
 
-bool call_cursor_shape(HWND hwnd, unsigned long long &hash, unsigned long long &meta) {
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0)
-        return false;
-
+bool call_cursor_shape(HWND hwnd, unsigned long long &hash, unsigned long long &meta, DWORD pid) {
     blackbone::Process proc;
     const NTSTATUS status = proc.Attach(pid);
     if (!NT_SUCCESS(status)) {
@@ -140,6 +144,7 @@ bool call_cursor_shape(HWND hwnd, unsigned long long &hash, unsigned long long &
     }
 
     const std::wstring dll_name = resolve_hook_dll(proc);
+    if (dll_name.empty()) return false;
     using cursor_part_t = unsigned long(__stdcall *)();
     auto hash_low = blackbone::MakeRemoteFunction<cursor_part_t>(proc, dll_name, "GetInputCursorShapeHashLow");
     auto hash_high = blackbone::MakeRemoteFunction<cursor_part_t>(proc, dll_name, "GetInputCursorShapeHashHigh");
@@ -163,20 +168,22 @@ bool call_cursor_shape(HWND hwnd, unsigned long long &hash, unsigned long long &
 namespace gosf::hook::input_hook_client {
 
 long Bind(HWND hwnd, int mode) {
-    if (!::IsWindow(hwnd))
-        return 0;
-
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto &refs = g_bind_refs[hwnd];
+    DWORD pid = 0;
+    if (!::GetWindowThreadProcessId(hwnd, &pid)) return 0;
+    auto &binding = g_bind_refs[hwnd];
+    if (binding.switching) return 0;
     // 鼠标和键盘 dx 会共用同一个目标进程 Hook，宿主侧只做一次注入。
-    if (refs > 0) {
-        ++refs;
+    if (binding.refs > 0) {
+        if (binding.process.Id() != pid || !binding.process.IsReachable(hwnd)) return 0;
+        ++binding.refs;
         return 1;
     }
 
-    const long ret = call_set_input_hook(hwnd, mode);
+    binding.process = gosf::WindowProcess(hwnd);
+    const long ret = binding.process.Id() == pid ? call_set_input_hook(hwnd, mode, pid) : 0;
     if (ret == 1) {
-        refs = 1;
+        binding.refs = 1;
     } else {
         g_bind_refs.erase(hwnd);
     }
@@ -192,15 +199,55 @@ long UnBind(HWND hwnd) {
     if (it == g_bind_refs.end())
         return 1;
 
-    if (it->second > 1) {
-        --it->second;
+    auto &binding = it->second;
+    if (binding.switching) return 0;
+    if (binding.refs > 1) {
+        --binding.refs;
         return 1;
     }
 
-    const long result = call_release_input_hook(hwnd);
-    if (result != 1) return result;
+    if (!binding.process.HasExited()) {
+        if (!binding.process.IsReachable(hwnd) || call_release_input_hook(hwnd, binding.process.Id()) != 1) return 0;
+    }
     g_bind_refs.erase(it);
     return 1;
+}
+
+long SwitchTarget(HWND from, HWND to, int session_refs) {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    auto current = g_bind_refs.find(from);
+    if (current == g_bind_refs.end()) return 0;
+    auto &source = current->second;
+    if (source.switching || source.refs != session_refs || !source.process.IsReachable(from)) return 0;
+
+    if (from != to) {
+        const auto destination = g_bind_refs.try_emplace(to);
+        if (!destination.second) return 0;
+        destination.first->second.switching = true;
+    }
+    source.switching = true;
+    const DWORD pid = source.process.Id();
+    lock.unlock();
+
+    // Cleanup calls the old window procedure, which can reenter this client on the UI thread.
+    long result = 0;
+    try {
+        result = call_switch_input_hook(from, to, pid);
+    } catch (...) {
+        // A failed RPC leaves the original references available for cleanup or retry.
+    }
+
+    lock.lock();
+    source.switching = false;
+    if (from != to) {
+        if (result == 1) {
+            g_bind_refs.at(to) = std::move(source);
+            g_bind_refs.erase(from);
+        } else {
+            g_bind_refs.erase(to);
+        }
+    }
+    return result;
 }
 
 long LockInput(HWND hwnd, int lock) {
@@ -210,10 +257,12 @@ long LockInput(HWND hwnd, int lock) {
         return lock == 0 ? 1 : 0;
 
     std::lock_guard<std::mutex> guard(g_mutex);
-    if (g_bind_refs.find(hwnd) == g_bind_refs.end())
+    const auto it = g_bind_refs.find(hwnd);
+    if (it != g_bind_refs.end() && it->second.switching) return 0;
+    if (it == g_bind_refs.end() || !it->second.process.IsReachable(hwnd))
         return lock == 0 ? 1 : 0;
 
-    return call_set_input_lock(hwnd, lock);
+    return call_set_input_lock(hwnd, lock, it->second.process.Id());
 }
 
 bool GetCursorShape(HWND hwnd, unsigned long long &hash, unsigned long long &meta) {
@@ -221,10 +270,11 @@ bool GetCursorShape(HWND hwnd, unsigned long long &hash, unsigned long long &met
         return false;
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_bind_refs.find(hwnd) == g_bind_refs.end())
+    const auto it = g_bind_refs.find(hwnd);
+    if (it == g_bind_refs.end() || it->second.switching || !it->second.process.IsReachable(hwnd))
         return false;
 
-    return call_cursor_shape(hwnd, hash, meta);
+    return call_cursor_shape(hwnd, hash, meta, it->second.process.Id());
 }
 
 } // namespace gosf::hook::input_hook_client

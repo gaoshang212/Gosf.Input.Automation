@@ -15,12 +15,11 @@ internal sealed class BackgroundTarget
     private readonly ScrollViewer scroll = new() { Width = 220, Height = 100 };
     private int clicks, keyDowns, keyUps, mouseDowns, mouseUps, activations, wheelEvents;
 
-    private BackgroundTarget()
+    private BackgroundTarget(double left)
     {
         window = new Window { Title = "Gosf background input target", Content = CreateContent(),
-            Width = 300, Height = 390, Left = 100, Top = 100, ShowActivated = false };
+            Width = 300, Height = 390, Left = left, Top = 100, ShowActivated = false };
         ObserveInput();
-        window.Loaded += (_, _) => WriteSnapshot();
     }
 
     private Canvas CreateContent()
@@ -47,18 +46,23 @@ internal sealed class BackgroundTarget
 
     public static int Run()
     {
-        var app = new Application();
-        var target = new BackgroundTarget();
-        _ = Task.Run(target.ReadCommands);
+        var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+        var target = new BackgroundTarget(100);
+        var second = new BackgroundTarget(450);
+        app.MainWindow = target.window;
+        target.window.Loaded += (_, _) => target.WriteSnapshot();
+        second.window.Show();
+        _ = Task.Run(() => target.ReadCommands(second));
         return app.Run(target.window);
     }
 
-    private async Task ReadCommands()
+    private async Task ReadCommands(BackgroundTarget second)
     {
         while (await Console.In.ReadLineAsync() is { } command)
         {
             if (command == "quit") break;
             if (command == "snapshot") await window.Dispatcher.InvokeAsync(WriteSnapshot);
+            if (command == "snapshot second") await window.Dispatcher.InvokeAsync(second.WriteSnapshot);
         }
         await window.Dispatcher.InvokeAsync(window.Close);
     }
@@ -67,17 +71,23 @@ internal sealed class BackgroundTarget
     {
         var hwnd = new WindowInteropHelper(window).Handle;
         var thumb = ((Track)slider.Template.FindName("PART_Track", slider)).Thumb;
+        if (!NativeDesktop.GetCursorPos(out var cursor)) throw new InvalidOperationException("GetCursorPos failed.");
         var snapshot = new TargetSnapshot((long)hwnd, Center(button, hwnd), Center(textBox, hwnd),
             Center(thumb, hwnd), Center(scroll, hwnd), clicks, keyDowns, keyUps, mouseDowns, mouseUps,
             activations, textBox.Text, slider.Value, scroll.VerticalOffset, wheelEvents,
-            Mouse.Captured != null, Keyboard.FocusedElement != null);
+            window.IsMouseCaptureWithin, window.IsKeyboardFocusWithin, Mouse.Captured != null || Keyboard.FocusedElement != null,
+            (long)NativeDesktop.GetActiveWindow(), ToClient(hwnd, cursor));
         Console.WriteLine(JsonSerializer.Serialize(snapshot));
     }
 
     private static TargetPoint Center(FrameworkElement element, nint hwnd)
     {
         var screen = element.PointToScreen(new Point(element.ActualWidth / 2, element.ActualHeight / 2));
-        var point = new NativePoint { X = (int)Math.Round(screen.X), Y = (int)Math.Round(screen.Y) };
+        return ToClient(hwnd, new NativePoint { X = (int)Math.Round(screen.X), Y = (int)Math.Round(screen.Y) });
+    }
+
+    private static TargetPoint ToClient(nint hwnd, NativePoint point)
+    {
         if (!NativeDesktop.ScreenToClient(hwnd, ref point)) throw new InvalidOperationException("ScreenToClient failed.");
         return new TargetPoint(point.X, point.Y);
     }
@@ -93,7 +103,8 @@ internal sealed class BackgroundTarget
 internal sealed record TargetPoint(int X, int Y);
 internal sealed record TargetSnapshot(long Hwnd, TargetPoint Button, TargetPoint TextBox, TargetPoint Thumb,
     TargetPoint Scroll, int Clicks, int KeyDowns, int KeyUps, int MouseDowns, int MouseUps, int Activations,
-    string Text, double SliderValue, double ScrollOffset, int WheelEvents, bool Captured, bool KeyboardFocused);
+    string Text, double SliderValue, double ScrollOffset, int WheelEvents, bool Captured, bool KeyboardFocused,
+    bool ThreadHasFocusOrCapture, long ThreadActiveWindow, TargetPoint Cursor);
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativePoint { public int X, Y; }
@@ -101,5 +112,7 @@ internal struct NativePoint { public int X, Y; }
 internal static class NativeDesktop
 {
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern nint GetActiveWindow();
+    [DllImport("user32.dll")] internal static extern bool GetCursorPos(out NativePoint point);
     [DllImport("user32.dll")] internal static extern bool ScreenToClient(nint hwnd, ref NativePoint point);
 }

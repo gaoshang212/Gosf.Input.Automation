@@ -116,6 +116,10 @@ void gosf::AutomationCore::UnBindWindow(long *ret) {
     internal::set_result(ret, m_context->bkproc.UnBindWindow());
 }
 
+void gosf::AutomationCore::SwitchTarget(LONG_PTR hwnd, long *ret) {
+    internal::set_result(ret, m_context->bkproc.SwitchTarget(reinterpret_cast<HWND>(hwnd)));
+}
+
 void gosf::AutomationCore::LockInput(long lock, long *ret) {
     internal::set_result(ret, m_context->bkproc.LockInput(lock));
 }

@@ -49,6 +49,7 @@ class GOSF_API AutomationCore {
     // 扩展绑定接口。显示截图使用 display_hwnd，鼠标和键盘输入使用 input_hwnd。
     void BindWindowEx(_In_ LONG_PTR display_hwnd, _In_ LONG_PTR input_hwnd, _In_ const wchar_t *display,
                       _In_ const wchar_t *mouse, _In_ const wchar_t *keypad, _In_ long mode, _Out_ long *ret);
+    void SwitchTarget(_In_ LONG_PTR hwnd, _Out_ long *ret);
     // 解绑窗口
     void UnBindWindow(_Out_ long *ret);
     // 临时锁定目标窗口的外部输入。只对 dx 鼠标、dx 键盘有效。

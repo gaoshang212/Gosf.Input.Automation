@@ -1,4 +1,5 @@
 #pragma once
+#include "../base/WindowProcess.h"
 
 #include "../input/keyboard/KeyboardBackend.h"
 #include "../input/mouse/WinMouse.h"
@@ -19,6 +20,7 @@ class BindingSession {
     long BindWindowEx(LONG_PTR display_hwnd, LONG_PTR input_hwnd, const std::wstring &display,
                       const std::wstring &mouse, const std::wstring &keypad, long mode);
     long UnBindWindow();
+    long SwitchTarget(HWND target);
     long LockInput(long lock);
     LONG_PTR GetBindWindow();
     long IsBind();
@@ -47,6 +49,7 @@ class BindingSession {
 
     HWND _display_hwnd = nullptr;
     HWND _input_hwnd = nullptr;
+    WindowProcess _input_process;
     int _is_bind = 0;
     int _mouse_mode = 0;
     int _keypad_mode = 0;

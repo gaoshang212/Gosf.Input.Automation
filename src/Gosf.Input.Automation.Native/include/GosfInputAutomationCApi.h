@@ -41,6 +41,7 @@ GOSF_C_API int GOSF_CALL GosfBindWindow(gosf_handle handle, intptr_t hwnd, const
                                   const wchar_t *keypad, int mode);
 GOSF_C_API int GOSF_CALL GosfBindWindowEx(gosf_handle handle, intptr_t display_hwnd, intptr_t input_hwnd,
                                     const wchar_t *display, const wchar_t *mouse, const wchar_t *keypad, int mode);
+GOSF_C_API int GOSF_CALL GosfSwitchTarget(gosf_handle handle, intptr_t hwnd);
 GOSF_C_API int GOSF_CALL GosfUnBindWindow(gosf_handle handle);
 GOSF_C_API int GOSF_CALL GosfLockInput(gosf_handle handle, int lock);
 GOSF_C_API intptr_t GOSF_CALL GosfGetBindWindow(gosf_handle handle);

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace gosf::hook {
@@ -27,7 +28,7 @@ const GUID GOSF_IID_IDirectInput8W = {0xBF798031, 0x483A, 0x4DA2, 0xAA, 0x99, 0x
 const GUID GOSF_GUID_SysMouse = {0x6F1D2B60, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
 const GUID GOSF_GUID_SysKeyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
 
-HWND InputHook::input_hwnd = nullptr;
+std::atomic<HWND> InputHook::input_hwnd{nullptr};
 MouseState InputHook::m_mouseState = {};
 BYTE InputHook::m_keyboardState[256] = {};
 BYTE InputHook::m_vkState[256] = {};
@@ -39,13 +40,22 @@ bool InputHook::m_cursorVisible = false;
 unsigned long long InputHook::m_cursorHash = 0;
 unsigned long long InputHook::m_cursorMeta = 0;
 LONG InputHook::m_inputLock = 0;
-bool InputHook::is_hooked = false;
+std::atomic<bool> InputHook::is_hooked{false};
 
 namespace {
 
 namespace key_message = gosf::input::key_message;
 
-WNDPROC g_rawWindowProc = nullptr;
+struct WindowProcedure {
+    WNDPROC original = nullptr;
+    bool installed = false;
+};
+bool g_wpfHooksEnabled = false;
+UINT g_prepareSwitchMessage = 0;
+thread_local unsigned int g_inputDispatchDepth = 0;
+std::mutex g_windowMutex;
+std::unordered_map<HWND, WindowProcedure> g_windowProcedures;
+std::atomic<bool> g_inputWindowDestroyed{false};
 void *g_mouseGetDeviceStateRaw = nullptr;
 void *g_keyboardGetDeviceStateRaw = nullptr;
 void *g_mouseGetDeviceDataRaw = nullptr;
@@ -70,6 +80,8 @@ std::mutex g_eventMutex;
 std::deque<DIDEVICEOBJECTDATA> g_mouseEvents;
 std::deque<DIDEVICEOBJECTDATA> g_keyboardEvents;
 std::deque<std::pair<HRAWINPUT, RAWINPUT>> g_rawEvents;
+// The prefix belongs to previous windows. Their pending WM_INPUT handles remain readable.
+size_t g_retiredRawCount = 0;
 RAWINPUTDEVICE g_registeredMouse = {};
 RAWINPUTDEVICE g_registeredKeyboard = {};
 bool g_rawMouseRegistered = false;
@@ -300,8 +312,10 @@ void push_dinput_event(std::deque<DIDEVICEOBJECTDATA> &events, DWORD offset, DWO
 }
 
 void push_raw_event(const RAWINPUT &raw) {
-    if (g_rawEvents.size() >= kRawEventLimit)
+    if (g_rawEvents.size() >= kRawEventLimit) {
         g_rawEvents.pop_front();
+        if (g_retiredRawCount) --g_retiredRawCount;
+    }
 
     const HRAWINPUT handle = reinterpret_cast<HRAWINPUT>(kFakeRawBase | (++g_rawSequence & 0xFFFF));
     g_rawEvents.emplace_back(handle, raw);
@@ -309,7 +323,7 @@ void push_raw_event(const RAWINPUT &raw) {
         ::PostMessage(InputHook::input_hwnd, WM_INPUT, RIM_INPUT, reinterpret_cast<LPARAM>(handle));
 }
 
-std::deque<std::pair<HRAWINPUT, RAWINPUT>>::iterator find_raw_event(HRAWINPUT handle) {
+auto find_raw_event(HRAWINPUT handle) {
     return std::find_if(g_rawEvents.begin(), g_rawEvents.end(), [&](const auto &event) {
         return event.first == handle;
     });
@@ -840,11 +854,24 @@ LPARAM client_to_screen_lparam(HWND hwnd, LPARAM lparam) {
     return MAKELPARAM(pt.x, pt.y);
 }
 
+WNDPROC original_proc(HWND hwnd) {
+    std::lock_guard<std::mutex> lock(g_windowMutex);
+    const auto record = g_windowProcedures.find(hwnd);
+    return record == g_windowProcedures.end() ? nullptr : record->second.original;
+}
+
+bool window_attached(HWND hwnd) {
+    const auto record = g_windowProcedures.find(hwnd);
+    return record != g_windowProcedures.end() && record->second.installed;
+}
+
 void dispatch_window_message(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     // 直接交给原窗口过程，避免异步队列里的真实鼠标消息覆盖脚本坐标。
-    if (!g_rawWindowProc) return;
-    wpf_input::PrepareMessage(hwnd, message, lparam, g_rawWindowProc);
-    ::CallWindowProc(g_rawWindowProc, hwnd, message, wparam, lparam);
+    const auto original = original_proc(hwnd);
+    if (!original) return;
+    wpf_input::DispatchScope scope;
+    wpf_input::PrepareMessage(hwnd, message, lparam, original);
+    ::CallWindowProc(original, hwnd, message, wparam, lparam);
     if (message == WM_KEYDOWN) wpf_input::TranslateKey(wparam, lparam);
 }
 
@@ -852,7 +879,6 @@ void dispatch_window_message(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 
 namespace {
 void reset_device_hooks() {
-    g_rawWindowProc = nullptr;
     InputHook::input_hwnd = nullptr;
     g_mouseGetDeviceStateRaw = nullptr;
     g_keyboardGetDeviceStateRaw = nullptr;
@@ -881,6 +907,7 @@ void reset_event_queues() {
     g_mouseEvents.clear();
     g_keyboardEvents.clear();
     g_rawEvents.clear();
+    g_retiredRawCount = 0;
     g_registeredMouse = {};
     g_registeredKeyboard = {};
     g_rawMouseRegistered = false;
@@ -888,8 +915,6 @@ void reset_event_queues() {
 }
 
 void reset_input_state() {
-    g_eventSequence = 0;
-    g_rawSequence = 0;
     memset(&InputHook::m_mouseState, 0, sizeof(InputHook::m_mouseState));
     memset(InputHook::m_vkState, 0, sizeof(InputHook::m_vkState));
     memset(InputHook::m_keyboardState, 0, sizeof(InputHook::m_keyboardState));
@@ -900,44 +925,146 @@ void reset_input_state() {
     InputHook::m_cursorVisible = false;
     InputHook::m_cursorHash = 0;
     InputHook::m_cursorMeta = 0;
-    InputHook::m_inputLock = 0;
 }
-bool install_input_hooks(HWND hwnd) {
+bool install_input_hooks() {
     if (!hook_dinput()) setlog("input hook dinput setup failed");
     if (!hook_win32_key_state() || !hook_win32_cursor()) return false;
     hook_raw_input();
-    return wpf_input::Install(hwnd, create_hook);
+    return true;
+}
+
+bool ensure_wpf_hooks(bool isWpf) {
+    if (!isWpf || g_wpfHooksEnabled) return true;
+    g_wpfHooksEnabled = wpf_input::InstallHooks(create_hook) && enable_input_hooks();
+    return g_wpfHooksEnabled;
+}
+
+bool attach_window(HWND hwnd) {
+    std::lock_guard<std::mutex> lock(g_windowMutex);
+    // Detached records allow an already-entered callback to finish forwarding. Once a
+    // window has been destroyed its UI thread can have no such callback awaiting lookup.
+    for (auto it = g_windowProcedures.begin(); it != g_windowProcedures.end();) {
+        if (!it->second.installed && !IsWindow(it->first)) it = g_windowProcedures.erase(it);
+        else ++it;
+    }
+    if (window_attached(hwnd)) return true;
+    auto record = g_windowProcedures.end();
+    try {
+        record = g_windowProcedures.try_emplace(hwnd).first;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    const auto original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(gosfWndProc));
+    if (!original) return false;
+    record->second.original = reinterpret_cast<WNDPROC>(original);
+    record->second.installed = true;
+    return true;
+}
+
+bool detach_window(HWND hwnd) {
+    const auto record = g_windowProcedures.find(hwnd);
+    if (record == g_windowProcedures.end() || !record->second.installed) return true;
+    // A newer subclass may have saved our procedure. Keep forwarding for its lifetime.
+    if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != reinterpret_cast<LONG_PTR>(gosfWndProc)) return true;
+    if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(record->second.original)))
+        return !IsWindow(hwnd);
+    record->second.installed = false;
+    return true;
+}
+
+bool local_window(HWND hwnd) {
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId();
+}
+
+bool old_window_ready(HWND hwnd) {
+    if (g_inputWindowDestroyed) return true;
+    DWORD_PTR ready = 0;
+    const auto sent = SendMessageTimeoutW(hwnd, g_prepareSwitchMessage, 0, 0,
+        SMTO_BLOCK | SMTO_ABORTIFHUNG, 2000, &ready);
+    return (sent && ready == 1) || g_inputWindowDestroyed;
 }
 }
 
 int InputHook::setup(HWND hwnd) {
-    if (!::IsWindow(hwnd)) return 0;
+    if (!local_window(hwnd)) return 0;
     RuntimeEnvironment::m_showErrorMsg = 0;
-    input_hwnd = hwnd;
+    if (!g_prepareSwitchMessage)
+        g_prepareSwitchMessage = RegisterWindowMessageW(L"Gosf.Input.Automation.PrepareSwitch.v1");
+    if (!g_prepareSwitchMessage || !AcquireMinHook()) return 0;
     reset_input_state();
-    if (!AcquireMinHook()) return 0;
-    if (!install_input_hooks(hwnd)) { release(); return 0; }
-    if (!enable_input_hooks()) { release(); return 0; }
-    g_rawWindowProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtr(hwnd, GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(gosfWndProc)));
-    if (!g_rawWindowProc) { release(); return 0; }
+    const bool isWpf = wpf_input::IsWpfWindow(hwnd);
+    if (!install_input_hooks() || !enable_input_hooks() || !ensure_wpf_hooks(isWpf) || !attach_window(hwnd)) {
+        release();
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_windowMutex);
+        if (window_attached(hwnd)) {
+            wpf_input::SetTarget(isWpf ? hwnd : nullptr);
+            g_inputWindowDestroyed = false;
+            input_hwnd = hwnd;
+            return 1;
+        }
+    }
+    release();
+    return 0;
+}
+
+bool InputHook::boundTo(HWND hwnd) {
+    std::lock_guard<std::mutex> lock(g_windowMutex);
+    return input_hwnd == hwnd && !g_inputWindowDestroyed && window_attached(hwnd);
+}
+
+int InputHook::switchTarget(HWND from, HWND to) {
+    if (input_hwnd != from || !local_window(to)) return 0;
+    if (!g_inputWindowDestroyed) {
+        if (!local_window(from)) return 0;
+    }
+    const bool isWpf = wpf_input::IsWpfWindow(to);
+    if (!ensure_wpf_hooks(isWpf) || !attach_window(to)) return 0;
+
+    // Only the old UI thread can confirm that a synthetic callback/gesture has finished.
+    if (!old_window_ready(from)) {
+        std::lock_guard<std::mutex> lock(g_windowMutex);
+        detach_window(to);
+        return 0;
+    }
+    std::lock_guard<std::mutex> windowLock(g_windowMutex);
+    if (!window_attached(to) || !local_window(to) || (!g_inputWindowDestroyed && !detach_window(from))) {
+        detach_window(to);
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_eventMutex);
+        g_keyboardEvents.clear();
+        g_mouseEvents.clear();
+        g_retiredRawCount = g_rawEvents.size();
+    }
+    reset_input_state();
+    wpf_input::SetTarget(isWpf ? to : nullptr);
+    g_inputWindowDestroyed = false;
+    input_hwnd = to;
     return 1;
 }
 
 int InputHook::release() {
     if (!wpf_input::RequestCleanup()) return 0;
-    LONG_PTR restored = 1;
-    if (g_rawWindowProc && ::IsWindow(input_hwnd))
-        restored = ::SetWindowLongPtr(input_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_rawWindowProc));
-    if (!restored) return 0;
+    {
+        std::lock_guard<std::mutex> lock(g_windowMutex);
+        if (!g_inputWindowDestroyed && !detach_window(input_hwnd)) return 0;
+        input_hwnd = nullptr;
+    }
     remove_input_hooks();
     ReleaseMinHook();
-    wpf_input::Reset();
+    g_wpfHooksEnabled = false;
+    wpf_input::SetTarget(nullptr);
     reset_device_hooks();
     reset_raw_hooks();
     reset_event_queues();
     reset_input_state();
-    return restored ? 1 : 0;
+    m_inputLock = 0;
+    return 1;
 }
 
 int InputHook::lockInput(int lock) {
@@ -1132,6 +1259,8 @@ HRESULT __stdcall hkGetDeviceData(IDirectInputDevice8W *device, DWORD object_siz
 }
 
 SHORT WINAPI hkGetKeyState(int vk) {
+    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
+        return reinterpret_cast<GetKeyStateFn>(g_getKeyStateRaw)(vk);
     if (wpf_input::ActiveThread() && vk >= 0 && vk < 256)
         return static_cast<SHORT>((InputHook::m_vkState[vk] & 1) | (InputHook::isKeyDown(vk) ? 0x8000 : 0));
     SHORT original = 0;
@@ -1143,6 +1272,8 @@ SHORT WINAPI hkGetKeyState(int vk) {
 }
 
 SHORT WINAPI hkGetAsyncKeyState(int vk) {
+    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
+        return reinterpret_cast<GetKeyStateFn>(g_getAsyncKeyStateRaw)(vk);
     SHORT original = 0;
     if (!wpf_input::ActiveThread() && !virtual_key_locked(vk) && g_getAsyncKeyStateRaw)
         original = reinterpret_cast<GetKeyStateFn>(g_getAsyncKeyStateRaw)(vk);
@@ -1155,6 +1286,8 @@ BOOL WINAPI hkGetKeyboardState(PBYTE key_state) {
     if (!key_state)
         return FALSE;
 
+    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
+        return reinterpret_cast<GetKeyboardStateFn>(g_getKeyboardStateRaw)(key_state);
     if (wpf_input::ActiveThread()) {
         memcpy(key_state, InputHook::m_vkState, 256);
         return TRUE;
@@ -1192,12 +1325,12 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT raw_input, UINT command, LPVOID data, PU
         std::lock_guard<std::mutex> lock(g_eventMutex);
         // 这是脚本自己压进来的 Raw Input，锁定外部输入时也要放行。
         auto it = find_raw_event(raw_input);
-        if (it == g_rawEvents.end())
-            return static_cast<UINT>(-1);
-
+        if (it == g_rawEvents.end()) return static_cast<UINT>(-1);
         const UINT ret = write_raw_input(it->second, command, data, size);
-        if (ret != static_cast<UINT>(-1) && command == RID_INPUT && data)
+        if (ret != static_cast<UINT>(-1) && command == RID_INPUT && data) {
+            if (it < g_rawEvents.begin() + g_retiredRawCount) --g_retiredRawCount;
             g_rawEvents.erase(it);
+        }
         return ret;
     }
 
@@ -1214,7 +1347,7 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
         return static_cast<UINT>(-1);
 
     std::lock_guard<std::mutex> lock(g_eventMutex);
-    const UINT available = static_cast<UINT>(g_rawEvents.size());
+    const UINT available = static_cast<UINT>(g_rawEvents.size() - g_retiredRawCount);
     if (!data) {
         if (available > 0) {
             set_out(size, sizeof(RAWINPUT));
@@ -1231,11 +1364,10 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
     const UINT capacity = *size / sizeof(RAWINPUT);
     const UINT copied = (std::min)(capacity, available);
     for (UINT i = 0; i < copied; ++i) {
-        data[i] = g_rawEvents[i].second;
+        data[i] = g_rawEvents[g_retiredRawCount + i].second;
     }
-    for (UINT i = 0; i < copied; ++i) {
-        g_rawEvents.pop_front();
-    }
+    const auto first = g_rawEvents.begin() + g_retiredRawCount;
+    g_rawEvents.erase(first, first + copied);
     set_out(size, copied * sizeof(RAWINPUT));
 
     if (copied > 0 || !g_getRawInputBufferRaw)
@@ -1412,18 +1544,42 @@ bool dispatch_xbutton(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 }
 
 LRESULT CALLBACK gosfWndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    const auto original = original_proc(hwnd);
+    if (!original) return DefWindowProcW(hwnd, message, wparam, lparam);
+    if (message == WM_NCDESTROY) {
+        {
+            std::lock_guard<std::mutex> lock(g_windowMutex);
+            if (hwnd == InputHook::input_hwnd) {
+                wpf_input::SetTarget(nullptr);
+                g_inputWindowDestroyed = true;
+            }
+            g_windowProcedures.erase(hwnd);
+        }
+        return CallWindowProcW(original, hwnd, message, wparam, lparam);
+    }
+    if (hwnd != InputHook::input_hwnd || g_inputWindowDestroyed)
+        return CallWindowProcW(original, hwnd, message, wparam, lparam);
+    if (message == g_prepareSwitchMessage) {
+        const auto& keys = InputHook::m_vkState;
+        if (g_inputDispatchDepth || std::any_of(std::begin(keys), std::end(keys),
+                [](BYTE state) { return (state & 0x80) != 0; })) return 0;
+        return wpf_input::RequestCleanup() ? 1 : 0;
+    }
     if (wpf_input::HandleCleanup(message)) return 1;
-    if (dispatch_left_button(hwnd, message, wparam, lparam) ||
+    ++g_inputDispatchDepth;
+    const bool handled = dispatch_left_button(hwnd, message, wparam, lparam) ||
         dispatch_middle_button(hwnd, message, wparam, lparam) ||
         dispatch_right_button(hwnd, message, wparam, lparam) ||
         dispatch_xbutton(hwnd, message, wparam, lparam) ||
         dispatch_mouse_motion(hwnd, message, wparam, lparam) ||
-        dispatch_keyboard(hwnd, message, wparam, lparam))
+        dispatch_keyboard(hwnd, message, wparam, lparam);
+    --g_inputDispatchDepth;
+    if (handled)
         return wpf_input::TakeUnsupportedOleDrag() ? GOSF_UNSUPPORTED_OLE_DRAG : 1;
     if (wpf_input::SuppressMessage(message)) return 1;
     if ((InputHook::mouseLocked() && mouse_window_message(message)) ||
         (InputHook::keyboardLocked() && keyboard_window_message(message))) return 1;
-    return ::CallWindowProc(g_rawWindowProc, hwnd, message, wparam, lparam);
+    return ::CallWindowProc(original, hwnd, message, wparam, lparam);
 }
 
 } // namespace

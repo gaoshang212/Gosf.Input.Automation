@@ -26,7 +26,8 @@ long BindingSession::BindWindowEx(LONG_PTR display_hwnd, LONG_PTR input_hwnd, co
     (void)mode;
     HWND displayWnd = display_hwnd == 0 ? GetDesktopWindow() : reinterpret_cast<HWND>(display_hwnd);
     HWND inputWnd = input_hwnd == 0 ? displayWnd : reinterpret_cast<HWND>(input_hwnd);
-    if (!::IsWindow(displayWnd) || !::IsWindow(inputWnd) || display != L"normal") {
+    _input_process = WindowProcess(inputWnd);
+    if (!::IsWindow(displayWnd) || !_input_process.Id() || display != L"normal") {
         reset_bind_state(true);
         return 0;
     }
@@ -66,6 +67,29 @@ long BindingSession::UnBindWindow() {
     return reset_bind_state(true);
 }
 
+long BindingSession::SwitchTarget(HWND target) {
+    DWORD target_pid = 0;
+    if (!_is_bind || _cleanup_pending || !::GetWindowThreadProcessId(target, &target_pid) ||
+        target_pid != _input_process.Id() || !_input_process.IsReachable(_input_hwnd))
+        return 0;
+
+    if (_mouse->HasPressedButtons() || _keyboard->HasPressedKeys()) return 0;
+    const int hook_refs = (_mouse_mode == IN_DX) + (_keypad_mode == IN_DX);
+    bool changed = target != _input_hwnd;
+    if (hook_refs) {
+        const long result = gosf::hook::input_hook_client::SwitchTarget(_input_hwnd, target, hook_refs);
+        if (!result) return 0;
+        changed = result == 1; // A numeric HWND can be reused after the previous window is destroyed.
+    }
+    if (changed) {
+        _mouse->SetTarget(target);
+        _keyboard->SetTarget(target);
+    }
+    _input_hwnd = target;
+    _display_hwnd = target;
+    return 1;
+}
+
 long BindingSession::LockInput(long lock) {
     if (lock < 0 || lock > 3)
         return 0;
@@ -93,6 +117,7 @@ long BindingSession::reset_bind_state(bool restore_default_input) {
 
     _display_hwnd = nullptr;
     _input_hwnd = nullptr;
+    _input_process = WindowProcess();
     _is_bind = 0;
     _mouse_mode = IN_NORMAL;
     _keypad_mode = IN_NORMAL;

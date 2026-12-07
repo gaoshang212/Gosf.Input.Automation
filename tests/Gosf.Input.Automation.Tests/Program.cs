@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using Gosf.Input.Automation;
 
 if (args.Contains("--target"))
@@ -31,6 +32,8 @@ try
     Assert(InputSession.BackendVersion == "0.4.8.3", "native backend version");
     using var input = new InputSession();
     Assert(!input.IsBound && input.BoundWindow == 0, "new session is unbound");
+    Assert(!input.SwitchWindow(window.Handle), "unbound session rejects switching");
+    Throws<ArgumentException>(() => input.SwitchWindow(0));
     Throws<ArgumentException>(() => input.BindWindow(0, MouseMode.WindowMessage, KeyboardMode.WindowMessage));
     Throws<ArgumentOutOfRangeException>(() => input.KeyPress(256));
     Throws<ArgumentOutOfRangeException>(() => input.MoveToSmooth(1, 1, -1));
@@ -54,9 +57,13 @@ try
     Assert(input.MovePath([new Point(1, 1), new Point(5, 5)], 1), "path");
     Assert(input.DragPath([new Point(1, 1), new Point(5, 5)], 1), "drag path");
     foreach (var button in Enum.GetValues<MouseButton>())
-        Assert(input.MouseDown(button) && input.MouseUp(button) && input.Click(button) && input.DoubleClick(button), $"{button} actions");
+    {
+        Assert(input.MouseDown(button) && !input.SwitchWindow(window.Child.Handle), $"held {button} blocks switching");
+        Assert(input.MouseUp(button) && input.Click(button) && input.DoubleClick(button), $"{button} actions");
+    }
     Assert(input.Scroll(120) && input.ScrollHorizontal(-120), "mouse wheel");
-    Assert(input.KeyDown(0x41) && input.KeyUp(0x41) && input.KeyPress(0x42), "virtual keys");
+    Assert(input.KeyDown(0x41) && !input.SwitchWindow(window.Child.Handle), "held letter key blocks switching");
+    Assert(input.KeyUp(0x41) && input.KeyPress(0x42), "virtual keys");
     Assert(input.KeyDown("ctrl") && input.KeyUp("ctrl") && input.KeyPress("enter"), "named keys");
     Assert(input.TypeText("测试A🙂", 1), "unicode text");
     Assert(input.TypeText(""), "empty text");
@@ -73,14 +80,32 @@ try
     Assert(input.MoveTo(5, 5) && input.Click(MouseButton.Left) && input.TypeText("子"), "child input");
     Assert(window.Child.Messages.Any(m => m.Msg == 0x0201), "child received mouse click");
     Assert(window.Child.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '子'), "child received text");
+    Assert(!input.SwitchWindow((nint)(-1)) && input.IsBound && input.BoundWindow == window.Handle,
+        "invalid switch preserves binding");
+    Assert(input.TypeText("旧") && window.Child.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '旧'),
+        "invalid switch preserves input destination");
+    Assert(input.SwitchWindow(window.Handle) && input.TypeText("父"), "switch input from child to display window");
+    Assert(window.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '父') &&
+        !window.Child.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '父'), "only parent received text");
+    Assert(input.SwitchWindow(window.Child.Handle) && input.BoundWindow == window.Child.Handle, "switch to child window");
+    Assert(input.TypeText("新") && window.Child.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '新'),
+        "child received text after switching back");
     Assert(input.UnbindWindow(), "child unbind");
     Assert(input.BindWindow(window.Handle, MouseMode.Foreground, KeyboardMode.ScanCode), "foreground/scancode binding");
     Assert(input.UnbindWindow(), "foreground unbind");
     input.Dispose();
     Throws<ObjectDisposedException>(() => input.TypeText(""));
 
+    TestClosedTargetSwitch(window, MouseMode.WindowMessage, KeyboardMode.WindowMessage);
+    if (args.Contains("--dx"))
+    {
+        TestClosedTargetSwitch(window, MouseMode.DirectInput, KeyboardMode.DirectInput);
+        TestReentrantSwitch(window);
+        TestMixedSwitch(window, MouseMode.DirectInput, KeyboardMode.WindowMessage, '鼠');
+        TestMixedSwitch(window, MouseMode.WindowMessage, KeyboardMode.DirectInput, '键');
+    }
     if (args.Contains("--dx") || args.Contains("--dx-target-x86") || args.Contains("--dx-target-x64"))
-        TestDx(args.Contains("--dx-target-x86"), args.Contains("--dx-target-x64"));
+        TestDx(args.Contains("--dx-target-x86"), args.Contains("--dx-target-x64"), window.Handle);
     Console.WriteLine($"PASS: {RuntimeInformationText()} input tests");
 }
 finally
@@ -89,7 +114,76 @@ finally
     ui.Join(TimeSpan.FromSeconds(10));
 }
 
-static void TestDx(bool targetX86, bool targetX64)
+static void TestReentrantSwitch(RecorderWindow window)
+{
+    using var input = new InputSession();
+    using var other = new InputSession();
+    var probe = (SwitchProbe)window.Invoke(new Func<SwitchProbe>(() => new SwitchProbe(window.Handle)))!;
+    try
+    {
+        Assert(input.BindWindow(probe.Hwnd, MouseMode.DirectInput, KeyboardMode.DirectInput), "bind reentry probe");
+        window.Invoke(() => probe.AssignHandle(probe.Hwnd));
+        var nested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        probe.Arm(() =>
+        {
+            try { nested.SetResult(other.BindWindow(probe.Hwnd, MouseMode.DirectInput, KeyboardMode.DirectInput)); }
+            catch (Exception e) { nested.SetException(e); }
+        });
+        bool switched = input.SwitchWindow(window.Handle);
+        Assert(!nested.Task.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(), "reentrant bind claimed the old target");
+        Assert(switched && input.BoundWindow == window.Handle, "reentrant bind interrupted the outer switch");
+        Assert(input.UnbindWindow(), "unbind after reentrant switch");
+    }
+    finally
+    {
+        window.Invoke(probe.Close);
+    }
+}
+
+static void TestClosedTargetSwitch(RecorderWindow window, MouseMode mouse, KeyboardMode keyboard)
+{
+    var dialog = (RecorderWindow)window.Invoke(new Func<RecorderWindow>(() =>
+    {
+        var form = new RecorderWindow(false);
+        form.Show();
+        return form;
+    }))!;
+    try
+    {
+        using var input = new InputSession();
+        Assert(input.BindWindow(window.Handle, mouse, keyboard) && input.SwitchWindow(dialog.Handle),
+            "switch to transient window");
+        Assert(input.TypeText("临") && dialog.Messages.Any(m => m.Msg == 0x0102 && m.WParam == '临'),
+            "transient window received input");
+        window.Invoke(dialog.Close);
+        Assert(dialog.IsDisposed && !dialog.IsHandleCreated, "transient window handle was destroyed");
+        Assert(input.SwitchWindow(window.Child.Handle) && input.BoundWindow == window.Child.Handle,
+            "switch from destroyed window to surviving child");
+        int before = window.Child.Messages.Count(m => m.Msg == 0x0102 && m.WParam == '续');
+        Assert(input.TypeText("续") && window.Child.Messages.Count(m => m.Msg == 0x0102 && m.WParam == '续') == before + 1,
+            "surviving child received input");
+        Assert(input.UnbindWindow() && !input.IsBound, "unbind surviving child");
+    }
+    finally
+    {
+        window.Invoke(dialog.Dispose);
+    }
+}
+
+static void TestMixedSwitch(RecorderWindow window, MouseMode mouse, KeyboardMode keyboard, char marker)
+{
+    using var input = new InputSession();
+    Assert(input.BindWindow(window.Handle, mouse, keyboard), "bind mixed input modes");
+    Assert(input.SwitchWindow(window.Child.Handle), "switch mixed input modes");
+    int clicks = window.Child.Messages.Count(m => m.Msg == 0x0202);
+    Assert(input.MoveTo(5, 5) && input.Click(MouseButton.Left) && input.TypeText(marker.ToString()), "send mixed input");
+    Assert(window.Child.Messages.Count(m => m.Msg == 0x0202) == clicks + 1 &&
+        window.Child.Messages.Any(m => m.Msg == 0x0102 && m.WParam == marker),
+        "mixed mouse and keyboard input both reached child");
+    Assert(input.UnbindWindow(), "unbind mixed input modes");
+}
+
+static void TestDx(bool targetX86, bool targetX64, nint otherProcessWindow = 0)
 {
     string executable = targetX86
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "dotnet", "dotnet.exe")
@@ -115,6 +209,9 @@ static void TestDx(bool targetX86, bool targetX64)
         Console.WriteLine("DX: binding target");
         Assert(input.BindWindow((nint)hwnd, MouseMode.DirectInput, KeyboardMode.DirectInput), "DX bind");
         Assert(input.IsBound && input.BoundWindow == (nint)hwnd, "DX binding state");
+        if (otherProcessWindow != 0)
+            Assert(!input.SwitchWindow(otherProcessWindow) && input.BoundWindow == (nint)hwnd,
+                "DX switch rejected a window from the controller process");
         string shape = input.GetCursorShape();
         Assert(shape.Length == 0 || shape.Split(',').Length == 6, "DX cursor shape format");
         Console.WriteLine("DX: sending input");
@@ -205,5 +302,34 @@ sealed class RecorderControl : Control
         Messages.Enqueue((m.Msg, m.WParam.ToInt64()));
         base.WndProc(ref m);
     }
+}
+
+sealed class SwitchProbe : NativeWindow
+{
+    public nint Hwnd { get; }
+    private Action? onSentMessage;
+
+    public void Arm(Action callback) => Volatile.Write(ref onSentMessage, callback);
+
+    public SwitchProbe(nint parent)
+    {
+        // A plain child HWND lets NativeWindow forward to the installed hook without a managed subclass in between.
+        Hwnd = CreateWindowExW(0, "STATIC", "", 0x40000000, 0, 0, 1, 1, parent, 0, 0, 0);
+        if (Hwnd == 0) throw new InvalidOperationException("Could not create reentry probe.");
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (InSendMessage()) Interlocked.Exchange(ref onSentMessage, null)?.Invoke();
+        base.WndProc(ref m);
+    }
+
+    public void Close() => DestroyWindow(Hwnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint CreateWindowExW(int exStyle, string className, string name, int style,
+        int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool InSendMessage();
 }
 

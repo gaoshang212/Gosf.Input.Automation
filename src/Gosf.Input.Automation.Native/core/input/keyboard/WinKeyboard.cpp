@@ -89,12 +89,10 @@ long WinKeyboard::Bind(HWND hwnd, long mode) {
 }
 
 long WinKeyboard::UnBind() {
-    _hwnd = NULL;
-    _mode = 0;
     _shift_down = false;
     _ctrl_down = false;
     _alt_down = false;
-    return 1;
+    return KeyboardBackend::UnBind();
 }
 
 long WinKeyboard::GetKeyState(long vk_code) {
@@ -158,6 +156,7 @@ long WinKeyboard::KeyDown(long vk_code) {
     }
     }
 
+    if (ret && vk_code >= 0 && vk_code < 256) _keys[static_cast<size_t>(vk_code)] = true;
     return ret;
 }
 
@@ -218,6 +217,7 @@ long WinKeyboard::KeyUp(long vk_code) {
     }
     }
 
+    if (ret && vk_code >= 0 && vk_code < 256) _keys[static_cast<size_t>(vk_code)] = false;
     return ret;
 }
 

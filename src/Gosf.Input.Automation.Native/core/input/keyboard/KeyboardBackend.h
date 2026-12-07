@@ -1,5 +1,6 @@
 #pragma once
 #include "../../base/Types.h"
+#include <bitset>
 
 namespace gosf::input {
 
@@ -12,6 +13,9 @@ class KeyboardBackend {
     virtual long Bind(HWND hwnd, long mode) = 0;
 
     virtual long UnBind();
+
+    bool HasPressedKeys() const { return _keys.any(); }
+    void SetTarget(HWND target) { _hwnd = target; }
 
     virtual long GetKeyState(long vk_code) = 0;
 
@@ -30,6 +34,7 @@ class KeyboardBackend {
   protected:
     HWND _hwnd;
     int _mode;
+    std::bitset<256> _keys;
 };
 
 } // namespace gosf::input

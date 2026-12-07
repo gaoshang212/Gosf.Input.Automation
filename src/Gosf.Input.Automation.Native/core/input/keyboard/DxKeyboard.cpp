@@ -32,13 +32,11 @@ long DxKeyboard::Bind(HWND hwnd, long mode) {
         return 0;
     _hwnd = hwnd;
     _mode = static_cast<int>(mode);
-    _keys.fill(0);
     return 1;
 }
 
 long DxKeyboard::UnBind() {
     if (input_hook_client::UnBind(_hwnd) != 1) return 0;
-    _keys.fill(0);
     return KeyboardBackend::UnBind();
 }
 
@@ -53,7 +51,7 @@ long DxKeyboard::KeyDown(long vk_code) {
     const long ret = message::SendTimeout(_hwnd, GOSF_WM_KEYDOWN, static_cast<WPARAM>(vk_code),
                                           key_message::BuildKeyLParam(static_cast<UINT>(vk_code), false));
     if (ret == 1)
-        _keys[static_cast<size_t>(vk_code)] = 0x80;
+        _keys[static_cast<size_t>(vk_code)] = true;
     return ret;
 }
 
@@ -64,7 +62,7 @@ long DxKeyboard::KeyUp(long vk_code) {
     const long ret = message::SendTimeout(_hwnd, GOSF_WM_KEYUP, static_cast<WPARAM>(vk_code),
                                           key_message::BuildKeyLParam(static_cast<UINT>(vk_code), true));
     if (ret == 1)
-        _keys[static_cast<size_t>(vk_code)] = 0;
+        _keys[static_cast<size_t>(vk_code)] = false;
     return ret;
 }
 

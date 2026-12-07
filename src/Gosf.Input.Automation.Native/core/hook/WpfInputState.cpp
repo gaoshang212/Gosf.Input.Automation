@@ -6,9 +6,10 @@
 
 namespace gosf::hook::wpf_input {
 namespace {
-HWND target = nullptr;
-DWORD targetThread = 0;
+std::atomic<HWND> target{nullptr};
+std::atomic<DWORD> targetThread{0};
 std::atomic<bool> active{false};
+thread_local unsigned int dispatchDepth = 0;
 UINT cleanupMessage = 0;
 POINT cursor = {};
 HWND focus = nullptr;
@@ -29,25 +30,30 @@ decltype(&SetCapture) originalSetCapture = nullptr;
 decltype(&ReleaseCapture) originalReleaseCapture = nullptr;
 
 bool TargetThread() {
-    return target && GetCurrentThreadId() == targetThread;
+    return GetCurrentThreadId() == targetThread;
 }
 
 bool OwnWindow(HWND hwnd) {
     return hwnd == target || (hwnd && IsChild(target, hwnd));
 }
 
+// WPF reevaluates the element under the mouse on its dispatcher between input messages.
+bool CursorThread() {
+    return active && TargetThread();
+}
+
 BOOL WINAPI VirtualGetCursorPos(LPPOINT point) {
-    if (!ActiveThread() || !point) return originalGetCursorPos(point);
+    if (!CursorThread() || !point) return originalGetCursorPos(point);
     *point = cursor;
     return TRUE;
 }
 
 DWORD WINAPI VirtualGetMessagePos() {
-    return ActiveThread() ? MAKELONG(cursor.x, cursor.y) : originalGetMessagePos();
+    return CursorThread() ? MAKELONG(cursor.x, cursor.y) : originalGetMessagePos();
 }
 
 HWND WINAPI VirtualWindowFromPoint(POINT point) {
-    if (ActiveThread() && point.x == cursor.x && point.y == cursor.y) return target;
+    if (CursorThread() && point.x == cursor.x && point.y == cursor.y) return target;
     return originalWindowFromPoint(point);
 }
 
@@ -56,7 +62,7 @@ HWND WINAPI VirtualGetFocus() {
 }
 
 HWND WINAPI VirtualSetFocus(HWND hwnd) {
-    if (!TargetThread() || (hwnd && !OwnWindow(hwnd))) return originalSetFocus(hwnd);
+    if (!TargetThread() || (hwnd ? !OwnWindow(hwnd) : !ActiveThread())) return originalSetFocus(hwnd);
     // Guard activation from the moment hooks are installed, including rebind before first input.
     const auto previous = focus;
     focus = hwnd;
@@ -64,7 +70,7 @@ HWND WINAPI VirtualSetFocus(HWND hwnd) {
 }
 
 HWND WINAPI VirtualGetActiveWindow() {
-    return ActiveThread() ? target : originalGetActiveWindow();
+    return ActiveThread() ? target.load() : originalGetActiveWindow();
 }
 
 HWND WINAPI VirtualSetActiveWindow(HWND hwnd) {
@@ -78,7 +84,9 @@ BOOL WINAPI VirtualSetForegroundWindow(HWND hwnd) {
 }
 
 HWND WINAPI VirtualGetCapture() {
-    return ActiveThread() ? capture : originalGetCapture();
+    // WPF can finish a drag in a dispatcher callback after the synthetic message returns.
+    if (TargetThread() && capture) return capture;
+    return ActiveThread() ? nullptr : originalGetCapture();
 }
 
 HWND WINAPI VirtualSetCapture(HWND hwnd) {
@@ -89,7 +97,7 @@ HWND WINAPI VirtualSetCapture(HWND hwnd) {
 }
 
 BOOL WINAPI VirtualReleaseCapture() {
-    if (!ActiveThread()) return originalReleaseCapture();
+    if (!ActiveThread() && !(TargetThread() && capture)) return originalReleaseCapture();
     const auto previous = capture;
     capture = nullptr;
     if (previous && windowProcedure) CallWindowProc(windowProcedure, previous, WM_CAPTURECHANGED, 0, 0);
@@ -138,17 +146,22 @@ bool InstallCaptureHooks(HookInstaller install) {
 }
 
 bool ActiveThread() {
-    return active && TargetThread();
+    return dispatchDepth && active && TargetThread();
 }
 
-bool Install(HWND hwnd, HookInstaller install) {
+DispatchScope::DispatchScope() { ++dispatchDepth; }
+DispatchScope::~DispatchScope() { --dispatchDepth; }
+
+bool HasTarget() { return target.load() != nullptr; }
+
+bool IsWpfWindow(HWND hwnd) {
     wchar_t className[256] = {};
-    if (!GetClassNameW(hwnd, className, 256)) return false;
-    if (wcsncmp(className, L"HwndWrapper[", 12) != 0) return true;
-    cleanupMessage = RegisterWindowMessageW(L"Gosf.Input.Automation.WpfCleanup.v1");
+    return GetClassNameW(hwnd, className, 256) && wcsncmp(className, L"HwndWrapper[", 12) == 0;
+}
+
+bool InstallHooks(HookInstaller install) {
+    if (!cleanupMessage) cleanupMessage = RegisterWindowMessageW(L"Gosf.Input.Automation.WpfCleanup.v1");
     if (!cleanupMessage) return false;
-    target = hwnd;
-    targetThread = GetWindowThreadProcessId(hwnd, nullptr);
     return InstallCursorHooks(install) && InstallFocusHooks(install) && InstallCaptureHooks(install)
         && InstallOleGuard(install);
 }
@@ -174,7 +187,7 @@ void PrepareMessage(HWND hwnd, UINT message, LPARAM lparam, WNDPROC original) {
 
 // Synthetic messages call the original WndProc directly; only external messages reach here.
 bool SuppressMessage(UINT message) {
-    if (!ActiveThread()) return false;
+    if (!active || !TargetThread()) return false;
     return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
         || message == WM_MOUSELEAVE || message == WM_CAPTURECHANGED || message == WM_KILLFOCUS;
 }
@@ -194,6 +207,7 @@ void TranslateKey(WPARAM key, LPARAM lparam) {
 
 bool HandleCleanup(UINT message) {
     if (!cleanupMessage || message != cleanupMessage) return false;
+    DispatchScope scope;
     if (!ActiveThread()) return true;
     VirtualReleaseCapture();
     focus = nullptr;
@@ -210,14 +224,15 @@ bool RequestCleanup() {
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &result) != 0;
 }
 
-void Reset() {
+void SetTarget(HWND hwnd) {
     active = false;
-    target = focus = capture = nullptr;
     targetThread = 0;
+    target = hwnd;
+    focus = capture = nullptr;
     cursor = {};
     windowProcedure = nullptr;
-    cleanupMessage = 0;
     unsupportedOleDrag = false;
+    if (hwnd) targetThread = GetWindowThreadProcessId(hwnd, nullptr);
 }
 }
 

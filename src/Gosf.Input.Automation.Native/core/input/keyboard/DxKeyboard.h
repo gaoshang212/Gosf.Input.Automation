@@ -1,7 +1,6 @@
 #pragma once
 
 #include "KeyboardBackend.h"
-#include <array>
 
 namespace gosf::input {
 
@@ -18,9 +17,6 @@ class DxKeyboard : public KeyboardBackend {
     long WaitKey(long vk_code, unsigned long time_out) override;
     long KeyPress(long vk_code) override;
     long InputChar(wchar_t ch) override;
-
-  private:
-    std::array<BYTE, 256> _keys{};
 };
 
 } // namespace gosf::input

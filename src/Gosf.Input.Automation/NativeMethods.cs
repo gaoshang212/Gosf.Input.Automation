@@ -37,6 +37,7 @@ internal static class NativeMethods
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern void GosfDestroy(nint handle);
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern nint GosfVer();
     [DllImport(Library, CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)] internal static extern int GosfBindWindowEx(AutomationHandle handle, nint display, nint input, string capture, string mouse, string keyboard, int mode);
+    [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern int GosfSwitchTarget(AutomationHandle handle, nint window);
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern int GosfUnBindWindow(AutomationHandle handle);
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern int GosfIsBind(AutomationHandle handle);
     [DllImport(Library, CallingConvention = CallingConvention.StdCall)] internal static extern nint GosfGetBindWindow(AutomationHandle handle);

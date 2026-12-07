@@ -13,6 +13,9 @@ class WinMouse {
 
     virtual long UnBind();
 
+    bool HasPressedButtons() const { return _button_state != 0; }
+    void SetTarget(HWND target);
+
     virtual long GetCursorPos(long &x, long &y);
 
     virtual long GetCursorShape(std::wstring &ret);
