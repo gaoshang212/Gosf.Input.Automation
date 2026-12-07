@@ -83,8 +83,8 @@ NuGet 包包含 `net462` 和 `net6.0-windows` 两份程序集，公共 API 一�
 打包后可验证 Framework 的双架构输入和包消费：
 
 ```powershell
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.2.0 -TargetFramework net462 -Platform x86
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.2.0 -TargetFramework net462 -Platform x64
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.0 -TargetFramework net462 -Platform x86
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.0 -TargetFramework net462 -Platform x64
 ```
 
 上述测试针对 4.6.2 引用程序集编译，并在本机安装的 Framework 4.x 运行时执行窗口消息、DirectInput、Unicode、路径及参数校验；不代表已在仅安装 4.6.2 的系统验证。WPF 控件回归的验证范围仍为下述 .NET 8 测试。

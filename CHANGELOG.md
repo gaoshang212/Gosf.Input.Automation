@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 
 - `InputSession.SwitchWindow(hwnd)` switches an existing binding between windows in the same process and reuses installed DirectInput hooks.

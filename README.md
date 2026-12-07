@@ -84,8 +84,8 @@ The package includes `net462` and `net6.0-windows` assemblies with the same publ
 Validate the .NET Framework package with both process architectures:
 
 ```powershell
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.2.0 -TargetFramework net462 -Platform x86
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.2.0 -TargetFramework net462 -Platform x64
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.0 -TargetFramework net462 -Platform x86
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.0 -TargetFramework net462 -Platform x64
 ```
 
 These tests compile against .NET Framework 4.6.2 reference assemblies and exercise window messages, DirectInput, Unicode, paths, and argument validation in standalone consumers. They run on the installed .NET Framework 4.x runtime; a machine with only the 4.6.2 runtime is not covered by this check. The .NET Framework reference assemblies are restored as a build-only dependency.
