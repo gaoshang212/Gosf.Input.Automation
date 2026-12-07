@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+### Fixed
+
+- Preserve simulated mouse button state for layout-driven WPF mouse moves during background DirectInput drags.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

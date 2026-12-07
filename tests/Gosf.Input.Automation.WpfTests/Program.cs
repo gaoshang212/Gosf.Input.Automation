@@ -74,8 +74,10 @@ internal static class Program
     {
         Check(input.MoveTo(ready.Thumb.X, ready.Thumb.Y) && input.MouseDown(MouseButton.Left), "drag start failed");
         var held = await Snapshot(target);
+        Check(held.Thumb != ready.Thumb && held.SliderLayoutButton.HasValue, "slider layout did not produce a mouse move");
+        Check(held.SliderLayoutButton == System.Windows.Input.MouseButtonState.Pressed && held.Captured,
+            "layout mouse move ended the drag while the left button was held");
         Check(held.Cursor == ready.Thumb, $"dispatcher read cursor {held.Cursor} between drag messages, expected {ready.Thumb}");
-        Check(held.Captured, "slider did not capture mouse");
         Check(!input.SwitchWindow((nint)second.Hwnd) && input.BoundWindow == (nint)ready.Hwnd,
             "switch split a drag between windows");
         Check(input.MoveBy(70, 0) && input.MouseUp(MouseButton.Left), "drag end failed");

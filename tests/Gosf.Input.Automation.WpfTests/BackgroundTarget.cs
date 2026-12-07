@@ -5,15 +5,18 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 internal sealed class BackgroundTarget
 {
+    private const double SliderLeft = 20;
     private readonly Window window;
     private readonly Button button = new() { Content = "Click", Width = 120, Height = 40 };
     private readonly TextBox textBox = new() { Width = 220, Height = 30 };
     private readonly Slider slider = new() { Width = 220, Height = 30, Minimum = 0, Maximum = 100, Value = 20 };
     private readonly ScrollViewer scroll = new() { Width = 220, Height = 100 };
     private int clicks, keyDowns, keyUps, mouseDowns, mouseUps, activations, wheelEvents;
+    private MouseButtonState? sliderLayoutButton;
 
     private BackgroundTarget(double left)
     {
@@ -27,7 +30,7 @@ internal sealed class BackgroundTarget
         var canvas = new Canvas();
         Place(canvas, button, 20, 20);
         Place(canvas, textBox, 20, 90);
-        Place(canvas, slider, 20, 140);
+        Place(canvas, slider, SliderLeft, 140);
         scroll.Content = new TextBlock { Text = string.Join("\n", Enumerable.Range(1, 50)), FontSize = 16 };
         Place(canvas, scroll, 20, 200);
         return canvas;
@@ -42,6 +45,14 @@ internal sealed class BackgroundTarget
         window.PreviewKeyUp += (_, _) => keyUps++;
         window.PreviewMouseWheel += (_, _) => wheelEvents++;
         window.Activated += (_, _) => activations++;
+        slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) =>
+        {
+            _ = slider.Dispatcher.InvokeAsync(() => Canvas.SetLeft(slider, SliderLeft + 5), DispatcherPriority.Background);
+        }));
+        slider.PreviewMouseMove += (_, e) =>
+        {
+            if (Canvas.GetLeft(slider) != SliderLeft) sliderLayoutButton = e.LeftButton;
+        };
     }
 
     public static int Run()
@@ -61,8 +72,10 @@ internal sealed class BackgroundTarget
         while (await Console.In.ReadLineAsync() is { } command)
         {
             if (command == "quit") break;
-            if (command == "snapshot") await window.Dispatcher.InvokeAsync(WriteSnapshot);
-            if (command == "snapshot second") await window.Dispatcher.InvokeAsync(second.WriteSnapshot);
+            if (command == "snapshot")
+                await window.Dispatcher.InvokeAsync(WriteSnapshot, DispatcherPriority.ApplicationIdle);
+            if (command == "snapshot second")
+                await window.Dispatcher.InvokeAsync(second.WriteSnapshot, DispatcherPriority.ApplicationIdle);
         }
         await window.Dispatcher.InvokeAsync(window.Close);
     }
@@ -76,7 +89,7 @@ internal sealed class BackgroundTarget
             Center(thumb, hwnd), Center(scroll, hwnd), clicks, keyDowns, keyUps, mouseDowns, mouseUps,
             activations, textBox.Text, slider.Value, scroll.VerticalOffset, wheelEvents,
             window.IsMouseCaptureWithin, window.IsKeyboardFocusWithin, Mouse.Captured != null || Keyboard.FocusedElement != null,
-            (long)NativeDesktop.GetActiveWindow(), ToClient(hwnd, cursor));
+            (long)NativeDesktop.GetActiveWindow(), ToClient(hwnd, cursor), sliderLayoutButton);
         Console.WriteLine(JsonSerializer.Serialize(snapshot));
     }
 
@@ -104,7 +117,7 @@ internal sealed record TargetPoint(int X, int Y);
 internal sealed record TargetSnapshot(long Hwnd, TargetPoint Button, TargetPoint TextBox, TargetPoint Thumb,
     TargetPoint Scroll, int Clicks, int KeyDowns, int KeyUps, int MouseDowns, int MouseUps, int Activations,
     string Text, double SliderValue, double ScrollOffset, int WheelEvents, bool Captured, bool KeyboardFocused,
-    bool ThreadHasFocusOrCapture, long ThreadActiveWindow, TargetPoint Cursor);
+    bool ThreadHasFocusOrCapture, long ThreadActiveWindow, TargetPoint Cursor, MouseButtonState? SliderLayoutButton);
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativePoint { public int X, Y; }

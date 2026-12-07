@@ -149,6 +149,10 @@ bool ActiveThread() {
     return dispatchDepth && active && TargetThread();
 }
 
+bool HasVirtualCapture() {
+    return CursorThread() && capture;
+}
+
 DispatchScope::DispatchScope() { ++dispatchDepth; }
 DispatchScope::~DispatchScope() { --dispatchDepth; }
 

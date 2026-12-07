@@ -1259,12 +1259,14 @@ HRESULT __stdcall hkGetDeviceData(IDirectInputDevice8W *device, DWORD object_siz
 }
 
 SHORT WINAPI hkGetKeyState(int vk) {
-    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
+    // A WPF layout update can query the held mouse buttons between messages during capture.
+    const bool simulated = wpf_input::ActiveThread() || (mouse_button_vk(vk) && wpf_input::HasVirtualCapture());
+    if (wpf_input::HasTarget() && !simulated)
         return reinterpret_cast<GetKeyStateFn>(g_getKeyStateRaw)(vk);
-    if (wpf_input::ActiveThread() && vk >= 0 && vk < 256)
+    if (simulated && vk >= 0 && vk < 256)
         return static_cast<SHORT>((InputHook::m_vkState[vk] & 1) | (InputHook::isKeyDown(vk) ? 0x8000 : 0));
     SHORT original = 0;
-    if (!wpf_input::ActiveThread() && !virtual_key_locked(vk) && g_getKeyStateRaw)
+    if (!simulated && !virtual_key_locked(vk) && g_getKeyStateRaw)
         original = reinterpret_cast<GetKeyStateFn>(g_getKeyStateRaw)(vk);
     if (InputHook::isKeyDown(vk))
         return static_cast<SHORT>(original | 0x8000);
