@@ -25,9 +25,10 @@ internal static class Program
             Bind(input, ready);
             await ExerciseKeyboard(input, target, ready);
             await ExerciseMouse(input, target, ready, second);
+            await ExerciseUncapturedDrag(input, target, ready);
             await ExerciseSwitch(input, target, ready, second);
             await ExerciseCleanup(input, target, ready);
-            Console.WriteLine("PASS: background WPF click, keys, modifiers, drag, wheel, target switching and rebind.");
+            Console.WriteLine("PASS: background WPF click, dispatcher focus, keys, drags with and without capture, wheel, target switching and rebind.");
             return 0;
         }
         finally { await StopTarget(target); }
@@ -57,7 +58,7 @@ internal static class Program
         Click(input, ready.Button);
         var clicked = await Snapshot(target);
         Check(clicked.Clicks == 1, "background Button.Click was not delivered");
-        Click(input, ready.TextBox);
+        Check(clicked.TextBoxFocused && clicked.ThreadFocus == ready.Hwnd, "dispatcher Keyboard.Focus did not focus the text box");
         Check(input.KeyPress(0x41) && input.TypeText("test"), "keyboard API failed");
         var typed = await Snapshot(target);
         Check(typed.KeyDowns > 0 && typed.KeyUps > 0 && typed.Text == "atest", "key/text input failed");
@@ -88,6 +89,23 @@ internal static class Program
         Check(scrolled.WheelEvents > 0 && scrolled.ScrollOffset > 0, "ScrollViewer did not scroll");
     }
 
+    private static async Task ExerciseUncapturedDrag(InputSession input, Process target, TargetSnapshot ready)
+    {
+        Check(input.MoveTo(ready.DragSurface.X, ready.DragSurface.Y) && input.MouseDown(MouseButton.Left),
+            "uncaptured drag start failed");
+        var held = await Snapshot(target);
+        Check(!held.Captured && held.DragSurface != ready.DragSurface && held.UncapturedLayoutButton.HasValue,
+            "drag surface layout did not produce a mouse move without capture");
+        Check(held.UncapturedLayoutButton == System.Windows.Input.MouseButtonState.Pressed,
+            "layout mouse move saw a released left button during an uncaptured drag");
+        Check(held.AsyncLeftButtonPressed && held.KeyboardStateLeftButtonPressed,
+            "native button queries lost the held left button between messages");
+        Check(input.MoveBy(30, 0) && input.MouseUp(MouseButton.Left), "uncaptured drag end failed");
+        var released = await Snapshot(target);
+        Check(released.UncapturedDragCompletions == 1 && !released.AsyncLeftButtonPressed && !released.KeyboardStateLeftButtonPressed,
+            "uncaptured drag did not complete and release the left button");
+    }
+
     private static async Task ExerciseSwitch(InputSession input, Process target, TargetSnapshot first, TargetSnapshot second)
     {
         var a = (nint)first.Hwnd;
@@ -111,13 +129,15 @@ internal static class Program
 
         Check(input.SwitchWindow(b) && input.BoundWindow == b, "switch to second window failed");
         var released = await Snapshot(target);
-        Check(!released.KeyboardFocused && !released.Captured, "first window kept focus/capture during switch");
+        Check(!released.KeyboardFocused && !released.Captured && released.ThreadFocus == second.ThreadFocus,
+            "first window kept focus/capture during switch");
         Click(input, second.Button);
-        Click(input, second.TextBox);
+        Check((await Snapshot(target, second: true)).TextBoxFocused, "dispatcher focus did not reach the text box after switching");
         Check(input.KeyPress(0x42), "could not send B key to second window");
         var changed = await Snapshot(target, second: true);
         var previous = await Snapshot(target);
-        Check(changed.Clicks == 1 && changed.Text == "b", "second window did not receive click and lowercase b");
+        Check(changed.Clicks == 1 && changed.Text == "b" && changed.ThreadFocus == second.Hwnd,
+            "second window did not receive virtual focus, click and lowercase b");
         Check(previous.Clicks == before.Clicks && previous.Text == before.Text, "first window received input for second window");
         Check(changed.ThreadActiveWindow == second.ThreadActiveWindow && previous.ThreadActiveWindow == second.ThreadActiveWindow,
             "dispatcher saw the second virtual active window outside input dispatch");
@@ -137,7 +157,8 @@ internal static class Program
         Check((await Snapshot(target)).Captured, "button capture missing before unbind");
         Check(input.UnbindWindow(), "unbind failed");
         var released = await Snapshot(target);
-        Check(!released.ThreadHasFocusOrCapture && released.Clicks == 1, "unbind did not cancel input cleanly");
+        Check(!released.ThreadHasFocusOrCapture && released.ThreadFocus == ready.ThreadFocus && released.Clicks == 1,
+            "unbind did not cancel input cleanly");
         await Task.Delay(1000);
         await Snapshot(target);
         Bind(input, ready);

@@ -37,23 +37,18 @@ bool OwnWindow(HWND hwnd) {
     return hwnd == target || (hwnd && IsChild(target, hwnd));
 }
 
-// WPF reevaluates the element under the mouse on its dispatcher between input messages.
-bool CursorThread() {
-    return active && TargetThread();
-}
-
 BOOL WINAPI VirtualGetCursorPos(LPPOINT point) {
-    if (!CursorThread() || !point) return originalGetCursorPos(point);
+    if (!ActiveThread() || !point) return originalGetCursorPos(point);
     *point = cursor;
     return TRUE;
 }
 
 DWORD WINAPI VirtualGetMessagePos() {
-    return CursorThread() ? MAKELONG(cursor.x, cursor.y) : originalGetMessagePos();
+    return ActiveThread() ? MAKELONG(cursor.x, cursor.y) : originalGetMessagePos();
 }
 
 HWND WINAPI VirtualWindowFromPoint(POINT point) {
-    if (CursorThread() && point.x == cursor.x && point.y == cursor.y) return target;
+    if (ActiveThread() && point.x == cursor.x && point.y == cursor.y) return target;
     return originalWindowFromPoint(point);
 }
 
@@ -70,7 +65,7 @@ HWND WINAPI VirtualSetFocus(HWND hwnd) {
 }
 
 HWND WINAPI VirtualGetActiveWindow() {
-    return ActiveThread() ? target.load() : originalGetActiveWindow();
+    return Dispatching() ? target.load() : originalGetActiveWindow();
 }
 
 HWND WINAPI VirtualSetActiveWindow(HWND hwnd) {
@@ -86,18 +81,18 @@ BOOL WINAPI VirtualSetForegroundWindow(HWND hwnd) {
 HWND WINAPI VirtualGetCapture() {
     // WPF can finish a drag in a dispatcher callback after the synthetic message returns.
     if (TargetThread() && capture) return capture;
-    return ActiveThread() ? nullptr : originalGetCapture();
+    return Dispatching() ? nullptr : originalGetCapture();
 }
 
 HWND WINAPI VirtualSetCapture(HWND hwnd) {
-    if (!ActiveThread() || !OwnWindow(hwnd)) return originalSetCapture(hwnd);
+    if (!Dispatching() || !OwnWindow(hwnd)) return originalSetCapture(hwnd);
     const auto previous = capture;
     capture = hwnd;
     return previous;
 }
 
 BOOL WINAPI VirtualReleaseCapture() {
-    if (!ActiveThread() && !(TargetThread() && capture)) return originalReleaseCapture();
+    if (!Dispatching() && !(TargetThread() && capture)) return originalReleaseCapture();
     const auto previous = capture;
     capture = nullptr;
     if (previous && windowProcedure) CallWindowProc(windowProcedure, previous, WM_CAPTURECHANGED, 0, 0);
@@ -105,7 +100,7 @@ BOOL WINAPI VirtualReleaseCapture() {
 }
 
 HRESULT WINAPI VirtualDoDragDrop(IDataObject* data, IDropSource* source, DWORD allowed, DWORD* effect) {
-    if (!ActiveThread()) return originalDoDragDrop(data, source, allowed, effect);
+    if (!Dispatching()) return originalDoDragDrop(data, source, allowed, effect);
     // OLE owns a desktop-level loop/capture, which this virtual window cannot support.
     unsupportedOleDrag = true;
     if (effect) *effect = DROPEFFECT_NONE;
@@ -146,11 +141,12 @@ bool InstallCaptureHooks(HookInstaller install) {
 }
 
 bool ActiveThread() {
-    return dispatchDepth && active && TargetThread();
+    // WPF queries input state from dispatcher callbacks between synthetic messages.
+    return active && TargetThread();
 }
 
-bool HasVirtualCapture() {
-    return CursorThread() && capture;
+bool Dispatching() {
+    return dispatchDepth && ActiveThread();
 }
 
 DispatchScope::DispatchScope() { ++dispatchDepth; }
@@ -191,13 +187,13 @@ void PrepareMessage(HWND hwnd, UINT message, LPARAM lparam, WNDPROC original) {
 
 // Synthetic messages call the original WndProc directly; only external messages reach here.
 bool SuppressMessage(UINT message) {
-    if (!active || !TargetThread()) return false;
+    if (!ActiveThread()) return false;
     return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
         || message == WM_MOUSELEAVE || message == WM_CAPTURECHANGED || message == WM_KILLFOCUS;
 }
 
 void TranslateKey(WPARAM key, LPARAM lparam) {
-    if (!ActiveThread()) return;
+    if (!Dispatching()) return;
     BYTE state[256] = {};
     GetKeyboardState(state);
     if ((state[VK_CONTROL] | state[VK_MENU]) & 0x80) return;

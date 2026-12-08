@@ -1259,8 +1259,7 @@ HRESULT __stdcall hkGetDeviceData(IDirectInputDevice8W *device, DWORD object_siz
 }
 
 SHORT WINAPI hkGetKeyState(int vk) {
-    // A WPF layout update can query the held mouse buttons between messages during capture.
-    const bool simulated = wpf_input::ActiveThread() || (mouse_button_vk(vk) && wpf_input::HasVirtualCapture());
+    const bool simulated = wpf_input::ActiveThread();
     if (wpf_input::HasTarget() && !simulated)
         return reinterpret_cast<GetKeyStateFn>(g_getKeyStateRaw)(vk);
     if (simulated && vk >= 0 && vk < 256)
@@ -1274,10 +1273,11 @@ SHORT WINAPI hkGetKeyState(int vk) {
 }
 
 SHORT WINAPI hkGetAsyncKeyState(int vk) {
-    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
+    const bool simulated = wpf_input::ActiveThread();
+    if (wpf_input::HasTarget() && !simulated)
         return reinterpret_cast<GetKeyStateFn>(g_getAsyncKeyStateRaw)(vk);
     SHORT original = 0;
-    if (!wpf_input::ActiveThread() && !virtual_key_locked(vk) && g_getAsyncKeyStateRaw)
+    if (!simulated && !virtual_key_locked(vk) && g_getAsyncKeyStateRaw)
         original = reinterpret_cast<GetKeyStateFn>(g_getAsyncKeyStateRaw)(vk);
     if (InputHook::isKeyDown(vk))
         return static_cast<SHORT>(original | 0x8000);
@@ -1288,12 +1288,12 @@ BOOL WINAPI hkGetKeyboardState(PBYTE key_state) {
     if (!key_state)
         return FALSE;
 
-    if (wpf_input::HasTarget() && !wpf_input::ActiveThread())
-        return reinterpret_cast<GetKeyboardStateFn>(g_getKeyboardStateRaw)(key_state);
     if (wpf_input::ActiveThread()) {
         memcpy(key_state, InputHook::m_vkState, 256);
         return TRUE;
     }
+    if (wpf_input::HasTarget())
+        return reinterpret_cast<GetKeyboardStateFn>(g_getKeyboardStateRaw)(key_state);
     BOOL ret = TRUE;
     if (g_getKeyboardStateRaw)
         ret = reinterpret_cast<GetKeyboardStateFn>(g_getKeyboardStateRaw)(key_state);
@@ -1311,7 +1311,7 @@ BOOL WINAPI hkGetKeyboardState(PBYTE key_state) {
 
 HCURSOR WINAPI hkSetCursor(HCURSOR cursor) {
     HCURSOR ret = nullptr;
-    if (wpf_input::ActiveThread()) ret = InputHook::m_cursor;
+    if (wpf_input::Dispatching()) ret = InputHook::m_cursor;
     else if (g_setCursorRaw)
         ret = reinterpret_cast<SetCursorFn>(g_setCursorRaw)(cursor);
 

@@ -5,18 +5,23 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 internal sealed class BackgroundTarget
 {
-    private const double SliderLeft = 20;
+    private const double DragControlLeft = 20;
+    private const int LeftButtonVirtualKey = 0x01;
     private readonly Window window;
     private readonly Button button = new() { Content = "Click", Width = 120, Height = 40 };
     private readonly TextBox textBox = new() { Width = 220, Height = 30 };
     private readonly Slider slider = new() { Width = 220, Height = 30, Minimum = 0, Maximum = 100, Value = 20 };
     private readonly ScrollViewer scroll = new() { Width = 220, Height = 100 };
+    private readonly Border dragSurface = new() { Width = 220, Height = 30, Background = Brushes.LightGray };
     private int clicks, keyDowns, keyUps, mouseDowns, mouseUps, activations, wheelEvents;
-    private MouseButtonState? sliderLayoutButton;
+    private MouseButtonState? sliderLayoutButton, uncapturedLayoutButton;
+    private bool uncapturedDragging;
+    private int uncapturedDragCompletions;
 
     private BackgroundTarget(double left)
     {
@@ -30,29 +35,51 @@ internal sealed class BackgroundTarget
         var canvas = new Canvas();
         Place(canvas, button, 20, 20);
         Place(canvas, textBox, 20, 90);
-        Place(canvas, slider, SliderLeft, 140);
+        Place(canvas, slider, DragControlLeft, 140);
         scroll.Content = new TextBlock { Text = string.Join("\n", Enumerable.Range(1, 50)), FontSize = 16 };
         Place(canvas, scroll, 20, 200);
+        Place(canvas, dragSurface, DragControlLeft, 310);
         return canvas;
     }
 
     private void ObserveInput()
     {
-        button.Click += (_, _) => clicks++;
+        button.Click += (_, _) =>
+        {
+            clicks++;
+            _ = window.Dispatcher.InvokeAsync(() => Keyboard.Focus(textBox), DispatcherPriority.Background);
+        };
         window.PreviewMouseDown += (_, _) => mouseDowns++;
         window.PreviewMouseUp += (_, _) => mouseUps++;
         window.PreviewKeyDown += (_, _) => keyDowns++;
         window.PreviewKeyUp += (_, _) => keyUps++;
         window.PreviewMouseWheel += (_, _) => wheelEvents++;
         window.Activated += (_, _) => activations++;
-        slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) =>
-        {
-            _ = slider.Dispatcher.InvokeAsync(() => Canvas.SetLeft(slider, SliderLeft + 5), DispatcherPriority.Background);
-        }));
+        slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => MoveAfterInput(slider)));
         slider.PreviewMouseMove += (_, e) =>
         {
-            if (Canvas.GetLeft(slider) != SliderLeft) sliderLayoutButton = e.LeftButton;
+            if (Canvas.GetLeft(slider) != DragControlLeft) sliderLayoutButton = e.LeftButton;
         };
+        dragSurface.MouseLeftButtonDown += (_, _) =>
+        {
+            uncapturedDragging = true;
+            MoveAfterInput(dragSurface);
+        };
+        dragSurface.MouseMove += (_, e) =>
+        {
+            if (Canvas.GetLeft(dragSurface) != DragControlLeft) uncapturedLayoutButton = e.LeftButton;
+            if (e.LeftButton == MouseButtonState.Released) uncapturedDragging = false;
+        };
+        dragSurface.MouseLeftButtonUp += (_, _) =>
+        {
+            if (uncapturedDragging) uncapturedDragCompletions++;
+            uncapturedDragging = false;
+        };
+    }
+
+    private static void MoveAfterInput(FrameworkElement control)
+    {
+        _ = control.Dispatcher.InvokeAsync(() => Canvas.SetLeft(control, DragControlLeft + 5), DispatcherPriority.Background);
     }
 
     public static int Run()
@@ -84,12 +111,16 @@ internal sealed class BackgroundTarget
     {
         var hwnd = new WindowInteropHelper(window).Handle;
         var thumb = ((Track)slider.Template.FindName("PART_Track", slider)).Thumb;
+        var keyState = new byte[256];
+        if (!NativeDesktop.GetKeyboardState(keyState)) throw new InvalidOperationException("GetKeyboardState failed.");
         if (!NativeDesktop.GetCursorPos(out var cursor)) throw new InvalidOperationException("GetCursorPos failed.");
         var snapshot = new TargetSnapshot((long)hwnd, Center(button, hwnd), Center(textBox, hwnd),
             Center(thumb, hwnd), Center(scroll, hwnd), clicks, keyDowns, keyUps, mouseDowns, mouseUps,
             activations, textBox.Text, slider.Value, scroll.VerticalOffset, wheelEvents,
             window.IsMouseCaptureWithin, window.IsKeyboardFocusWithin, Mouse.Captured != null || Keyboard.FocusedElement != null,
-            (long)NativeDesktop.GetActiveWindow(), ToClient(hwnd, cursor), sliderLayoutButton);
+            (long)NativeDesktop.GetActiveWindow(), ToClient(hwnd, cursor), sliderLayoutButton, Center(dragSurface, hwnd),
+            uncapturedLayoutButton, uncapturedDragCompletions, textBox.IsKeyboardFocused, (long)NativeDesktop.GetFocus(),
+            NativeDesktop.GetAsyncKeyState(LeftButtonVirtualKey) < 0, (keyState[LeftButtonVirtualKey] & 0x80) != 0);
         Console.WriteLine(JsonSerializer.Serialize(snapshot));
     }
 
@@ -117,7 +148,9 @@ internal sealed record TargetPoint(int X, int Y);
 internal sealed record TargetSnapshot(long Hwnd, TargetPoint Button, TargetPoint TextBox, TargetPoint Thumb,
     TargetPoint Scroll, int Clicks, int KeyDowns, int KeyUps, int MouseDowns, int MouseUps, int Activations,
     string Text, double SliderValue, double ScrollOffset, int WheelEvents, bool Captured, bool KeyboardFocused,
-    bool ThreadHasFocusOrCapture, long ThreadActiveWindow, TargetPoint Cursor, MouseButtonState? SliderLayoutButton);
+    bool ThreadHasFocusOrCapture, long ThreadActiveWindow, TargetPoint Cursor, MouseButtonState? SliderLayoutButton,
+    TargetPoint DragSurface, MouseButtonState? UncapturedLayoutButton, int UncapturedDragCompletions,
+    bool TextBoxFocused, long ThreadFocus, bool AsyncLeftButtonPressed, bool KeyboardStateLeftButtonPressed);
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativePoint { public int X, Y; }
@@ -126,6 +159,9 @@ internal static class NativeDesktop
 {
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern nint GetActiveWindow();
+    [DllImport("user32.dll")] internal static extern nint GetFocus();
+    [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] internal static extern bool GetKeyboardState([Out] byte[] state);
     [DllImport("user32.dll")] internal static extern bool GetCursorPos(out NativePoint point);
     [DllImport("user32.dll")] internal static extern bool ScreenToClient(nint hwnd, ref NativePoint point);
 }

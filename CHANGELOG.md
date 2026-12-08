@@ -9,7 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Preserve simulated mouse button state for layout-driven WPF mouse moves during background DirectInput drags.
+- Preserve simulated button and key state between WPF input messages so layout-driven mouse moves can continue background DirectInput drags with or without mouse capture.
+- Restore simulated focus between input messages so a dispatcher call to `Keyboard.Focus` can direct text and shortcuts such as Ctrl+A to a background text box.
 
 ## [0.3.0] - 2026-12-07
 
