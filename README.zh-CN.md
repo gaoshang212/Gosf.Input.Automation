@@ -57,10 +57,11 @@ input.UnbindWindow(); // Dispose 也会释放绑定资源
 - `WindowMessage` 通过窗口消息输入，不需要切换前台，也不会改变真实键盘状态。目标必须处理相应消息；使用 Raw Input、DirectInput、全局按键状态或自定义输入的程序可能忽略它。
 - `DirectInput` 对应 op 的 `dx` 模式，会向目标进程注入对应位数的 `Gosf.Input.Automation.Native` 模块并使用 hook，可能支持部分 Raw Input/DirectInput 场景；它不是硬件输入，受目标进程权限、保护机制和具体实现影响，不保证兼容所有程序。调用进程和目标进程必须同为 x86 或同为 x64；跨位数 DX 可能卡住或导致目标进程退出，库会抛出 `PlatformNotSupportedException`。窗口消息模式不受此限制。
 - 绑定当前进程内的窗口时直接调用 Hook 导出接口。原生模块保留到进程退出；成功解绑仍会移除 Hook。
+- 升级到 0.3.2 后，双击前请先重启加载过旧版 DirectInput 模块的目标进程。请在目标 UI 线程之外调用 `DoubleClick(MouseButton.Left)`，以便在模态回调期间向原窗口发送最后一次鼠标松开消息。
 - WPF 请同时使用 `MouseMode.DirectInput` 和 `KeyboardMode.DirectInput`。绑定 `HwndWrapper[` 窗口时，自动启用目标 UI 线程的鼠标位置、焦点、鼠标捕获和键盘状态 Hook，再通过正常窗口消息进入 WPF 输入管线。没有使用 UI Automation、反射调用控件方法或直接修改控件值，也没有引入 EasyHook。`WindowMessage` 模式没有这些状态模拟，不能据此保证 WPF 响应。
 - WPF 适配已在本机 .NET 8 的 x86/x64 独立进程验证普通 Button、TextBox、Slider、ScrollViewer。需要 Windows 10 1607 或更新版本；按键转字符使用 `ToUnicodeEx` 的不修改系统键盘缓冲区选项。支持普通按键、Shift/Ctrl 和直接 Unicode 文本；IME 组合输入、死键、AltGr、系统快捷键尚未支持或验证。跨 HWND 弹出菜单、HwndHost、多个 UI 线程、最小化/隐藏窗口及其他 WPF 版本尚未验证。
 - WPF Hook 在绑定期间会屏蔽目标窗口收到的真实鼠标消息，不适合同时手动操作同一目标窗口。模拟输入生效后，目标 UI 线程在两条消息之间仍能读到模拟坐标、按键和焦点。同一线程上的其他窗口也可能读到这些状态。拖动时，该线程可以查到虚拟鼠标捕获，直到拖动结束。切换目标和解绑都会清理旧窗口的虚拟捕获与焦点。它仍是软件模拟，并不保证目标无法辨别输入来源。
-- 虚拟输入期间不支持 WPF OLE 拖放（`DragDrop.DoDragDrop`）。此类调用会被取消，触发它的输入返回 `false`；同窗口内的普通鼠标拖动仍可使用。
+- WPF 虚拟输入会取消 OLE 拖放（`DragDrop.DoDragDrop`）。如果拖放发生在输入完成前，该次输入返回 `false`。双击打开模态窗口时，回调可能在最后一次松键后才继续执行。此时即使已调用 `SwitchWindow` 切换窗口，旧回调触发的拖放仍会被取消，不影响已完成的双击和后续输入的结果。同一窗口内的普通鼠标拖动仍可使用。
 - `UnbindWindow()` 返回 `false` 时，应保留会话并重试解绑。清理未完成时拒绝鼠标和键盘操作；清理成功后恢复默认前台输入后端。
 - x86 输入 Hook 的导出名称通过原生项目的 `hook-exports-x86.def` 提供，供 DX 模式解析。
 - Windows 的权限隔离会限制对更高完整性级别窗口的消息与输入操作。请在合适的权限级别下运行。参见 [PostMessage](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-postmessagew) 和 [SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)。
@@ -83,8 +84,8 @@ NuGet 包包含 `net462` 和 `net6.0-windows` 两份程序集，公共 API 一�
 打包后可验证 Framework 的双架构输入和包消费：
 
 ```powershell
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.1 -TargetFramework net462 -Platform x86
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.1 -TargetFramework net462 -Platform x64
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.2 -TargetFramework net462 -Platform x86
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.2 -TargetFramework net462 -Platform x64
 ```
 
 上述测试针对 4.6.2 引用程序集编译，并在本机安装的 Framework 4.x 运行时执行窗口消息、DirectInput、Unicode、路径及参数校验；不代表已在仅安装 4.6.2 的系统验证。WPF 控件回归的验证范围仍为下述 .NET 8 测试。

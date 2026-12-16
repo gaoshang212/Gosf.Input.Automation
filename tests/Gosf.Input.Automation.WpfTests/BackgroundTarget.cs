@@ -21,6 +21,9 @@ internal sealed class BackgroundTarget
     private int clicks, keyDowns, keyUps, mouseDowns, mouseUps, activations, wheelEvents;
     private MouseButtonState? sliderLayoutButton, uncapturedLayoutButton;
     private bool uncapturedDragging;
+    private DispatcherFrame? doubleClickFrame;
+    private readonly ManualResetEventSlim finishRelease = new();
+    private bool insideDoubleClick;
     private int uncapturedDragCompletions;
 
     private BackgroundTarget(double left)
@@ -49,8 +52,28 @@ internal sealed class BackgroundTarget
             clicks++;
             _ = window.Dispatcher.InvokeAsync(() => Keyboard.Focus(textBox), DispatcherPriority.Background);
         };
+        button.MouseDoubleClick += (_, _) =>
+        {
+            if (doubleClickFrame is { } frame)
+            {
+                Console.WriteLine("double entered");
+                insideDoubleClick = true;
+                Dispatcher.PushFrame(frame);
+                insideDoubleClick = false;
+                ReportOleDrag();
+                Console.WriteLine("double exited");
+            }
+        };
         window.PreviewMouseDown += (_, _) => mouseDowns++;
-        window.PreviewMouseUp += (_, _) => mouseUps++;
+        window.PreviewMouseUp += (_, _) =>
+        {
+            mouseUps++;
+            if (insideDoubleClick)
+            {
+                Console.WriteLine("release entered");
+                finishRelease.Wait(TimeSpan.FromSeconds(5));
+            }
+        };
         window.PreviewKeyDown += (_, _) => keyDowns++;
         window.PreviewKeyUp += (_, _) => keyUps++;
         window.PreviewMouseWheel += (_, _) => wheelEvents++;
@@ -94,11 +117,66 @@ internal sealed class BackgroundTarget
         return app.Run(target.window);
     }
 
+    private void ReportOleDrag()
+    {
+        // A real OLE loop can also return None. Cancel it and report the unexpected callback.
+        void OnQuery(object sender, QueryContinueDragEventArgs e)
+        {
+            e.Action = DragAction.Cancel;
+            e.Handled = true;
+            Console.WriteLine("entered real OLE drag loop");
+        }
+        button.PreviewQueryContinueDrag += OnQuery;
+        var effect = DragDrop.DoDragDrop(button, "test", DragDropEffects.Copy);
+        button.PreviewQueryContinueDrag -= OnQuery;
+        Console.WriteLine("OLE " + effect);
+    }
+
+    private void OnOleKeyDown(object sender, KeyEventArgs e)
+    {
+        window.PreviewKeyDown -= OnOleKeyDown;
+        ReportOleDrag();
+    }
+
+    private void OnOleRelease(object sender, MouseButtonEventArgs e)
+    {
+        window.PreviewMouseUp -= OnOleRelease;
+        ReportOleDrag();
+    }
+
+    private void ArmInput(string command)
+    {
+        void OnDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            button.MouseDoubleClick -= OnDoubleClick;
+            if (command == "arm release ole")
+            {
+                window.PreviewMouseUp += OnOleRelease;
+                return;
+            }
+            if (command == "arm late ole")
+            {
+                doubleClickFrame = new DispatcherFrame();
+                Dispatcher.PushFrame(doubleClickFrame);
+            }
+            ReportOleDrag();
+        }
+        if (command == "arm double") doubleClickFrame = new DispatcherFrame();
+        else if (command == "arm key ole") window.PreviewKeyDown += OnOleKeyDown;
+        else button.MouseDoubleClick += OnDoubleClick;
+        Console.WriteLine("armed");
+    }
+
     private async Task ReadCommands(BackgroundTarget second)
     {
         while (await Console.In.ReadLineAsync() is { } command)
         {
             if (command == "quit") break;
+            if (command is "arm double" or "arm key ole" or "arm early ole" or "arm release ole" or "arm late ole")
+                await window.Dispatcher.InvokeAsync(() => ArmInput(command));
+            if (command == "finish release") finishRelease.Set();
+            if (command == "end double")
+                await window.Dispatcher.InvokeAsync(() => { doubleClickFrame!.Continue = false; doubleClickFrame = null; });
             if (command == "snapshot")
                 await window.Dispatcher.InvokeAsync(WriteSnapshot, DispatcherPriority.ApplicationIdle);
             if (command == "snapshot second")
@@ -157,6 +235,7 @@ internal struct NativePoint { public int X, Y; }
 
 internal static class NativeDesktop
 {
+    [DllImport("user32.dll")] internal static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern nint GetActiveWindow();
     [DllImport("user32.dll")] internal static extern nint GetFocus();

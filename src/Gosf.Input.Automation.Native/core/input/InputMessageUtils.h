@@ -5,10 +5,22 @@
 
 namespace gosf::input::message {
 
-// 键鼠的窗口消息都用同一套超时发送，避免目标窗口卡住时脚本一起挂住。
+// Wait for an earlier submitted release without resending a command that was already accepted.
+inline bool SendWithPendingRetry(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT flags, DWORD_PTR& reply) {
+    const auto deadline = GetTickCount64() + 2000;
+    for (;;) {
+        const auto now = GetTickCount64();
+        if (now >= deadline || !SendMessageTimeoutW(hwnd, message, wp, lp, flags,
+                static_cast<UINT>(deadline - now), &reply)) return false;
+        if (message < WM_USER || reply != GOSF_INPUT_PENDING) return true;
+        if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) return false;
+        Sleep(5);
+    }
+}
+
 inline long SendTimeout(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     DWORD_PTR result = 0;
-    if (!::SendMessageTimeout(hwnd, message, wparam, lparam, SMTO_BLOCK, 2000, &result)) return 0;
+    if (!SendWithPendingRetry(hwnd, message, wparam, lparam, SMTO_BLOCK, result)) return 0;
     return result == GOSF_UNSUPPORTED_OLE_DRAG ? 0L : 1L;
 }
 

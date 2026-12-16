@@ -28,7 +28,8 @@ internal static class Program
             await ExerciseUncapturedDrag(input, target, ready);
             await ExerciseSwitch(input, target, ready, second);
             await ExerciseCleanup(input, target, ready);
-            Console.WriteLine("PASS: background WPF click, dispatcher focus, keys, drags with and without capture, wheel, target switching and rebind.");
+            await ExerciseDoubleClick(input, target, ready, second);
+            Console.WriteLine("PASS: background WPF clicks, modal double-clicks, OLE cancellation, dispatcher focus, keys, drags, wheel, target switching and rebind.");
             return 0;
         }
         finally { await StopTarget(target); }
@@ -170,6 +171,76 @@ internal static class Program
         Check(input.UnbindWindow(), "final unbind failed");
         var final = await Snapshot(target);
         Check(!final.ThreadHasFocusOrCapture, "final cleanup failed");
+    }
+
+    private static async Task ArmInput(Process target, string command)
+    {
+        await target.StandardInput.WriteLineAsync(command);
+        Check(await target.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)) == "armed", $"target not armed for {command}");
+    }
+
+    private static async Task CheckOleCancelled(Process target)
+    {
+        var result = await target.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Check(result == "OLE None", $"background OLE drag was not cancelled by the hook ({result})");
+    }
+
+    private static async Task StartModalDoubleClick(InputSession input, Process target, TargetSnapshot first)
+    {
+        await ArmInput(target, "arm double");
+        Check(input.MoveTo(first.Button.X, first.Button.Y), "move before double click failed");
+        var click = Task.Run(() => input.DoubleClick(MouseButton.Left));
+        Check(await target.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)) == "double entered",
+            "WPF did not raise MouseDoubleClick");
+        Check(await target.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)) == "release entered",
+            "final release waited for the double-click callback");
+        try { Check(await Task.WhenAny(click, Task.Delay(150)) != click, "DoubleClick returned before release completed"); }
+        finally { await target.StandardInput.WriteLineAsync("finish release"); }
+        Check(await click.WaitAsync(TimeSpan.FromSeconds(3)), "double click failed");
+    }
+
+    private static async Task ExerciseDoubleClick(InputSession input, Process target, TargetSnapshot first, TargetSnapshot second)
+    {
+        Bind(input, first);
+        await ExerciseDoubleClickOle(input, target, first);
+        await Task.Delay((int)NativeDesktop.GetDoubleClickTime() + 50);
+        var a = await Snapshot(target);
+        var b = await Snapshot(target, second: true);
+        await StartModalDoubleClick(input, target, first);
+        await ArmInput(target, "arm key ole");
+        Check(!input.KeyDown("shift"), "nested key down ignored OLE rejection");
+        await CheckOleCancelled(target);
+        Check(input.KeyUp("shift"), "OLE rejection leaked into key up");
+        Check(input.SwitchWindow((nint)second.Hwnd), "switch blocked behind the modal double-click callback");
+        var after = await Snapshot(target);
+        Check(after.MouseDowns == a.MouseDowns + 2 && after.MouseUps == a.MouseUps + 2,
+            "original window did not receive exactly two presses and two releases");
+        Check((await Snapshot(target, second: true)).MouseUps == b.MouseUps, "final release went to the new window");
+        Click(input, second.Button);
+        Check((await Snapshot(target, second: true)).MouseUps == b.MouseUps + 1, "new window missed the next click");
+        await target.StandardInput.WriteLineAsync("end double");
+        await CheckOleCancelled(target);
+        Check(await target.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)) == "double exited",
+            "original callback did not exit");
+        Check(input.DoubleClick(MouseButton.Left) && input.UnbindWindow(), "unbind failed after double click");
+        Check((await Snapshot(target, second: true)).MouseUps == b.MouseUps + 3, "unbind lost the final release");
+    }
+
+    private static async Task ExerciseDoubleClickOle(InputSession input, Process target, TargetSnapshot first)
+    {
+        foreach (var command in new[] { "arm early ole", "arm release ole", "arm late ole" })
+        {
+            await Task.Delay((int)NativeDesktop.GetDoubleClickTime() + 50);
+            await ArmInput(target, command);
+            Check(input.MoveTo(first.Button.X, first.Button.Y), "move before OLE double-click failed");
+            var clicked = input.DoubleClick(MouseButton.Left);
+            var late = command == "arm late ole";
+            if (late) await target.StandardInput.WriteLineAsync("end double");
+            await CheckOleCancelled(target);
+            Check(clicked == late, $"unexpected double-click result for {command}");
+            Check(input.MoveTo(first.TextBox.X, first.TextBox.Y), "double-click OLE rejection leaked into the next move");
+            Check((await Snapshot(target)).Cursor == first.TextBox, "the next move did not reach the target");
+        }
     }
 
     private static void Click(InputSession input, TargetPoint point)

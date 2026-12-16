@@ -9,13 +9,15 @@ namespace {
 std::atomic<HWND> target{nullptr};
 std::atomic<DWORD> targetThread{0};
 std::atomic<bool> active{false};
-thread_local unsigned int dispatchDepth = 0;
+// A submitted double-click can open a modal loop and outlive its binding.
+std::atomic<unsigned long long> binding{1};
+thread_local unsigned long long dispatchBinding = 0;
 UINT cleanupMessage = 0;
 POINT cursor = {};
 HWND focus = nullptr;
 HWND capture = nullptr;
 WNDPROC windowProcedure = nullptr;
-bool unsupportedOleDrag = false;
+thread_local bool* unsupportedOleDrag = nullptr;
 decltype(&DoDragDrop) originalDoDragDrop = nullptr;
 decltype(&GetCursorPos) originalGetCursorPos = nullptr;
 decltype(&GetMessagePos) originalGetMessagePos = nullptr;
@@ -100,9 +102,9 @@ BOOL WINAPI VirtualReleaseCapture() {
 }
 
 HRESULT WINAPI VirtualDoDragDrop(IDataObject* data, IDropSource* source, DWORD allowed, DWORD* effect) {
-    if (!Dispatching()) return originalDoDragDrop(data, source, allowed, effect);
-    // OLE owns a desktop-level loop/capture, which this virtual window cannot support.
-    unsupportedOleDrag = true;
+    // A WPF callback can resume after SwitchWindow has invalidated its dispatch binding.
+    if (unsupportedOleDrag) *unsupportedOleDrag = true;
+    else if (!Dispatching()) return originalDoDragDrop(data, source, allowed, effect);
     if (effect) *effect = DROPEFFECT_NONE;
     return DRAGDROP_S_CANCEL;
 }
@@ -146,11 +148,11 @@ bool ActiveThread() {
 }
 
 bool Dispatching() {
-    return dispatchDepth && ActiveThread();
+    return dispatchBinding == binding && ActiveThread();
 }
 
-DispatchScope::DispatchScope() { ++dispatchDepth; }
-DispatchScope::~DispatchScope() { --dispatchDepth; }
+DispatchScope::DispatchScope() : previousBinding(dispatchBinding) { dispatchBinding = binding.load(); }
+DispatchScope::~DispatchScope() { dispatchBinding = previousBinding; }
 
 bool HasTarget() { return target.load() != nullptr; }
 
@@ -166,11 +168,10 @@ bool InstallHooks(HookInstaller install) {
         && InstallOleGuard(install);
 }
 
-bool TakeUnsupportedOleDrag() {
-    const bool rejected = unsupportedOleDrag;
-    unsupportedOleDrag = false;
-    return rejected;
+OleDragScope::OleDragScope(bool& rejected) : previous(unsupportedOleDrag) {
+    unsupportedOleDrag = TargetThread() ? &rejected : nullptr;
 }
+OleDragScope::~OleDragScope() { unsupportedOleDrag = previous; }
 
 void PrepareMessage(HWND hwnd, UINT message, LPARAM lparam, WNDPROC original) {
     if (hwnd != target) return;
@@ -225,13 +226,13 @@ bool RequestCleanup() {
 }
 
 void SetTarget(HWND hwnd) {
+    ++binding;
     active = false;
     targetThread = 0;
     target = hwnd;
     focus = capture = nullptr;
     cursor = {};
     windowProcedure = nullptr;
-    unsupportedOleDrag = false;
     if (hwnd) targetThread = GetWindowThreadProcessId(hwnd, nullptr);
 }
 }

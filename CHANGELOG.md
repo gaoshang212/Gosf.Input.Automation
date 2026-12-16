@@ -5,6 +5,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-16
+
+### Fixed
+
+- DirectInput left double-clicks sent from outside the target UI thread deliver the final release to the original window at the configured mouse interval, including inside modal callbacks.
+- WPF virtual input now cancels OLE drags from a resumed double-click callback even after switching windows. A late cancellation no longer causes the next input to fail.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed

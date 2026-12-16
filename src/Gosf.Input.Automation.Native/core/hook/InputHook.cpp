@@ -3,6 +3,7 @@
 #include "../base/Utils.h"
 #include "../base/Environment.h"
 #include "../input/keyboard/KeyMessageUtils.h"
+#include "../input/InputMessageUtils.h"
 #include "../input/mouse/CursorShape.h"
 #include "../hook/ApiResolver.h"
 #include "MinHookRuntime.h"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -53,6 +55,13 @@ struct WindowProcedure {
 bool g_wpfHooksEnabled = false;
 UINT g_prepareSwitchMessage = 0;
 thread_local unsigned int g_inputDispatchDepth = 0;
+std::atomic<HWND> g_releaseOwner{nullptr};
+thread_local UINT_PTR g_releaseTimer = 0;
+thread_local LPARAM g_releasePoint = 0;
+thread_local WPARAM g_releaseButtons = 0;
+thread_local std::unique_ptr<void, decltype(&CloseHandle)> g_releaseEvent{nullptr, &CloseHandle};
+thread_local std::shared_ptr<bool> g_releaseOleRejected;
+thread_local ULONGLONG g_releaseDue = 0;
 std::mutex g_windowMutex;
 std::unordered_map<HWND, WindowProcedure> g_windowProcedures;
 std::atomic<bool> g_inputWindowDestroyed{false};
@@ -977,11 +986,11 @@ bool local_window(HWND hwnd) {
     return GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId();
 }
 
-bool old_window_ready(HWND hwnd) {
+bool old_window_ready(HWND hwnd, bool unbinding = false) {
     if (g_inputWindowDestroyed) return true;
     DWORD_PTR ready = 0;
-    const auto sent = SendMessageTimeoutW(hwnd, g_prepareSwitchMessage, 0, 0,
-        SMTO_BLOCK | SMTO_ABORTIFHUNG, 2000, &ready);
+    const auto sent = input::message::SendWithPendingRetry(hwnd, g_prepareSwitchMessage, unbinding, 0,
+        SMTO_BLOCK | SMTO_ABORTIFHUNG, ready);
     return (sent && ready == 1) || g_inputWindowDestroyed;
 }
 }
@@ -1031,7 +1040,7 @@ int InputHook::switchTarget(HWND from, HWND to) {
         return 0;
     }
     std::lock_guard<std::mutex> windowLock(g_windowMutex);
-    if (!window_attached(to) || !local_window(to) || (!g_inputWindowDestroyed && !detach_window(from))) {
+    if (g_releaseOwner || !window_attached(to) || !local_window(to) || (!g_inputWindowDestroyed && !detach_window(from))) {
         detach_window(to);
         return 0;
     }
@@ -1049,10 +1058,13 @@ int InputHook::switchTarget(HWND from, HWND to) {
 }
 
 int InputHook::release() {
-    if (!wpf_input::RequestCleanup()) return 0;
+    const HWND pending = g_releaseOwner;
+    if (pending) {
+        if (!old_window_ready(pending, true)) return 0;
+    } else if (!wpf_input::RequestCleanup()) return 0;
     {
         std::lock_guard<std::mutex> lock(g_windowMutex);
-        if (!g_inputWindowDestroyed && !detach_window(input_hwnd)) return 0;
+        if (g_releaseOwner || (!g_inputWindowDestroyed && !detach_window(input_hwnd))) return 0;
         input_hwnd = nullptr;
     }
     remove_input_hooks();
@@ -1545,12 +1557,98 @@ bool dispatch_xbutton(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     return true;
 }
 
+void cancel_release_timer() {
+    KillTimer(nullptr, g_releaseTimer);
+    g_releaseTimer = 0;
+}
+
+void CALLBACK deliver_double_click_release(HWND, UINT, UINT_PTR timer, DWORD) {
+    if (!g_releaseTimer || timer != g_releaseTimer || GetTickCount64() < g_releaseDue) return;
+    const HWND hwnd = g_releaseOwner;
+    cancel_release_timer();
+    ++g_inputDispatchDepth;
+    auto released = std::move(g_releaseEvent);
+    auto rejected = std::move(g_releaseOleRejected);
+    wpf_input::OleDragScope scope(*rejected);
+    dispatch_left_button(hwnd, GOSF_WM_LBUTTONUP, g_releaseButtons, g_releasePoint);
+    --g_inputDispatchDepth;
+    if (!g_releaseTimer) {
+        HWND expected = hwnd;
+        g_releaseOwner.compare_exchange_strong(expected, nullptr);
+    }
+    if (!*rejected) SetEvent(released.get());
+}
+
+bool arm_double_click_release(const GosfLeftDoubleClick& click) {
+    wchar_t name[80];
+    click.ReleaseEventName(name);
+    g_releaseEvent.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, name));
+    if (!g_releaseEvent) return false;
+    g_releaseDue = GetTickCount64() + click.delay;
+    g_releaseTimer = SetTimer(nullptr, 0, click.delay, deliver_double_click_release);
+    if (!g_releaseTimer) {
+        g_releaseEvent.reset();
+        return false;
+    }
+    g_releasePoint = click.point;
+    g_releaseButtons = click.buttons & ~MK_LBUTTON;
+    return true;
+}
+
+LRESULT start_left_double_click(HWND hwnd, const GosfLeftDoubleClick click) {
+    if (click.delay > USER_TIMER_MAXIMUM || !(InSendMessageEx(nullptr) & ISMEX_SEND)) return 0;
+    std::shared_ptr<bool> rejected;
+    try { rejected = std::make_shared<bool>(false); }
+    catch (const std::bad_alloc&) { return 0; }
+    {
+        std::lock_guard<std::mutex> lock(g_windowMutex);
+        if (hwnd != InputHook::input_hwnd || !window_attached(hwnd) || g_inputWindowDestroyed ||
+            g_releaseOwner || InputHook::isKeyDown(VK_LBUTTON)) return 0;
+        if (!arm_double_click_release(click)) return 0;
+        g_releaseOwner = hwnd;
+        if (!ReplyMessage(GOSF_DOUBLE_CLICK_ACCEPTED)) {
+            cancel_release_timer();
+            g_releaseEvent.reset();
+            g_releaseOwner = nullptr;
+            return 0;
+        }
+    }
+    // Either callback can finish first. Both report rejection only to this double-click.
+    g_releaseOleRejected = rejected;
+    wpf_input::OleDragScope scope(*rejected);
+    dispatch_left_button(hwnd, GOSF_WM_LBUTTONDBLCLK, click.buttons, click.point);
+    return GOSF_DOUBLE_CLICK_ACCEPTED;
+}
+
+LRESULT dispatch_input(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    bool rejected = false;
+    wpf_input::OleDragScope scope(rejected);
+    ++g_inputDispatchDepth;
+    const bool handled = dispatch_left_button(hwnd, message, wparam, lparam) ||
+        dispatch_middle_button(hwnd, message, wparam, lparam) ||
+        dispatch_right_button(hwnd, message, wparam, lparam) ||
+        dispatch_xbutton(hwnd, message, wparam, lparam) ||
+        dispatch_mouse_motion(hwnd, message, wparam, lparam) ||
+        dispatch_keyboard(hwnd, message, wparam, lparam);
+    --g_inputDispatchDepth;
+    if (!handled) return 0;
+    return rejected ? GOSF_UNSUPPORTED_OLE_DRAG : 1;
+}
+
 LRESULT CALLBACK gosfWndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     const auto original = original_proc(hwnd);
     if (!original) return DefWindowProcW(hwnd, message, wparam, lparam);
     if (message == WM_NCDESTROY) {
         {
             std::lock_guard<std::mutex> lock(g_windowMutex);
+            if (hwnd == g_releaseOwner) {
+                if (g_releaseTimer) {
+                    cancel_release_timer();
+                    g_releaseEvent.reset();
+                    g_releaseOleRejected.reset();
+                }
+                g_releaseOwner = nullptr;
+            }
             if (hwnd == InputHook::input_hwnd) {
                 wpf_input::SetTarget(nullptr);
                 g_inputWindowDestroyed = true;
@@ -1561,23 +1659,25 @@ LRESULT CALLBACK gosfWndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     }
     if (hwnd != InputHook::input_hwnd || g_inputWindowDestroyed)
         return CallWindowProcW(original, hwnd, message, wparam, lparam);
+    if (message == WM_COPYDATA && lparam) {
+        const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+        if (data->dwData && data->dwData == GosfLeftDoubleClickMessage()) {
+            if (data->cbData != sizeof(GosfLeftDoubleClick) || !data->lpData) return 0;
+            return start_left_double_click(hwnd, *static_cast<const GosfLeftDoubleClick*>(data->lpData));
+        }
+    }
+    if (hwnd == g_releaseOwner && (message == g_prepareSwitchMessage ||
+            (message >= GOSF_WM_MOUSEMOVE && message <= GOSF_WM_MOUSEHWHEEL) ||
+            message == GOSF_WM_KEYDOWN || message == GOSF_WM_KEYUP || message == GOSF_WM_CHAR))
+        return GOSF_INPUT_PENDING;
     if (message == g_prepareSwitchMessage) {
         const auto& keys = InputHook::m_vkState;
-        if (g_inputDispatchDepth || std::any_of(std::begin(keys), std::end(keys),
-                [](BYTE state) { return (state & 0x80) != 0; })) return 0;
+        if (g_inputDispatchDepth || (!wparam && std::any_of(std::begin(keys), std::end(keys),
+                [](BYTE state) { return (state & 0x80) != 0; }))) return 0;
         return wpf_input::RequestCleanup() ? 1 : 0;
     }
     if (wpf_input::HandleCleanup(message)) return 1;
-    ++g_inputDispatchDepth;
-    const bool handled = dispatch_left_button(hwnd, message, wparam, lparam) ||
-        dispatch_middle_button(hwnd, message, wparam, lparam) ||
-        dispatch_right_button(hwnd, message, wparam, lparam) ||
-        dispatch_xbutton(hwnd, message, wparam, lparam) ||
-        dispatch_mouse_motion(hwnd, message, wparam, lparam) ||
-        dispatch_keyboard(hwnd, message, wparam, lparam);
-    --g_inputDispatchDepth;
-    if (handled)
-        return wpf_input::TakeUnsupportedOleDrag() ? GOSF_UNSUPPORTED_OLE_DRAG : 1;
+    if (const auto result = dispatch_input(hwnd, message, wparam, lparam)) return result;
     if (wpf_input::SuppressMessage(message)) return 1;
     if ((InputHook::mouseLocked() && mouse_window_message(message)) ||
         (InputHook::keyboardLocked() && keyboard_window_message(message))) return 1;

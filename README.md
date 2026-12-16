@@ -57,10 +57,11 @@ For shortcuts, use `KeyDown("ctrl")`, `KeyPress("a")`, and `KeyUp("ctrl")`. See 
 - `WindowMessage` sends window messages without changing real keyboard state or activating the target. Applications using Raw Input, DirectInput, global key state, or custom input handling may ignore it.
 - `DirectInput` injects the matching native module and installs hooks. Caller and target must have the same bitness; cross-bitness binding throws `PlatformNotSupportedException`. Permissions, protected processes, and application behavior affect compatibility.
 - Binding to a window in the current process calls the hook exports directly. The native module remains loaded until process exit; successful unbinding still removes the hooks.
+- After upgrading to 0.3.2, restart any target that loaded an older DirectInput module before sending a double-click. Call `DoubleClick(MouseButton.Left)` from outside the target UI thread so the final release can run during a modal callback.
 - For WPF, use both `MouseMode.DirectInput` and `KeyboardMode.DirectInput`. On `HwndWrapper[` windows, hooks emulate mouse position, focus, capture, and keyboard state on the target UI thread. Input enters the normal WPF message pipeline.
 - Local WPF validation covers .NET 8 x86/x64 Button, TextBox, Slider, and ScrollViewer controls. WPF support requires Windows 10 1607 or later. Ordinary keys, Shift/Ctrl, and Unicode text are covered. IME composition, dead keys, AltGr, system shortcuts, cross-HWND popups, HwndHost, multiple UI threads, hidden/minimized windows, and other WPF versions are not supported or have not been validated.
 - WPF hooks suppress real mouse messages to the target while bound. Avoid manually interacting with the same window during automation. While virtual input is active, the target UI thread can read simulated cursor position, key states, and focus between messages. Other windows on that thread can also read this state. The thread can see virtual mouse capture until the drag ends. Switching targets and unbinding both clear the old window's virtual capture and focus.
-- WPF OLE drag-and-drop (`DragDrop.DoDragDrop`) is unsupported during virtual input. Such calls are cancelled and the triggering input returns `false`; ordinary mouse dragging within a window remains available.
+- WPF virtual input cancels OLE drag-and-drop (`DragDrop.DoDragDrop`). The triggering input returns `false` if the drag starts before the input completes. A modal double-click callback can resume after the final button release, even after `SwitchWindow`. A drag started then is still cancelled and leaves both the completed double-click and subsequent input results unchanged. Ordinary mouse dragging within a window remains available.
 - If `UnbindWindow()` returns `false`, retain the session and retry unbinding. Mouse and keyboard operations are rejected while cleanup is pending; successful cleanup restores the default foreground backends.
 - Windows integrity levels restrict input and messages sent to elevated windows. Run at a suitable permission level. See [PostMessage](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-postmessagew) and [SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput).
 
@@ -84,8 +85,8 @@ The package includes `net462` and `net6.0-windows` assemblies with the same publ
 Validate the .NET Framework package with both process architectures:
 
 ```powershell
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.1 -TargetFramework net462 -Platform x86
-./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.1 -TargetFramework net462 -Platform x64
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.2 -TargetFramework net462 -Platform x86
+./scripts/test-package.ps1 -PackageDirectory artifacts/packages -Version 0.3.2 -TargetFramework net462 -Platform x64
 ```
 
 These tests compile against .NET Framework 4.6.2 reference assemblies and exercise window messages, DirectInput, Unicode, paths, and argument validation in standalone consumers. They run on the installed .NET Framework 4.x runtime; a machine with only the 4.6.2 runtime is not covered by this check. The .NET Framework reference assemblies are restored as a build-only dependency.

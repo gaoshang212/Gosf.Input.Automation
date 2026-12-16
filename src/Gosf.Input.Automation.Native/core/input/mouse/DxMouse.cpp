@@ -1,5 +1,6 @@
 #include "DxMouse.h"
 #include "CursorShape.h"
+#include <memory>
 #include "../InputMessageUtils.h"
 #include "../../hook/HookProtocol.h"
 #include "../../hook/InputHookClient.h"
@@ -110,6 +111,23 @@ long DxMouse::click(long (DxMouse::*down)(), long (DxMouse::*up)()) {
 long DxMouse::send_double_click(UINT message, UINT up_message, WPARAM button) {
     const POINT pt = current_client_point();
     const WPARAM state = button_state_with(button, true);
+    if (message == GOSF_WM_LBUTTONDBLCLK && GetWindowThreadProcessId(_hwnd, nullptr) != GetCurrentThreadId()) {
+        GosfLeftDoubleClick click{{}, static_cast<DWORD>(MOUSE_DX_DELAY),
+            static_cast<DWORD>(state), static_cast<LONG>(MAKELPARAM(pt.x, pt.y))};
+        if (FAILED(CoCreateGuid(&click.completion))) return 0;
+        const UINT tag = GosfLeftDoubleClickMessage();
+        wchar_t name[80];
+        click.ReleaseEventName(name);
+        std::unique_ptr<void, decltype(&CloseHandle)> released(CreateEventW(nullptr, TRUE, FALSE, name), &CloseHandle);
+        if (!released || GetLastError() == ERROR_ALREADY_EXISTS || !tag) return 0;
+        COPYDATASTRUCT data{tag, sizeof(click), &click};
+        DWORD_PTR reply = 0;
+        if (!SendMessageTimeoutW(_hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+                SMTO_BLOCK, 2000, &reply) || reply != GOSF_DOUBLE_CLICK_ACCEPTED) return 0;
+        if (WaitForSingleObject(released.get(), click.delay + 2000) != WAIT_OBJECT_0) return 0;
+        set_button_state(button, false);
+        return 1;
+    }
     const long r1 = message::SendTimeout(_hwnd, message, state, MAKELPARAM(pt.x, pt.y));
     if (r1)
         set_button_state(button, true);

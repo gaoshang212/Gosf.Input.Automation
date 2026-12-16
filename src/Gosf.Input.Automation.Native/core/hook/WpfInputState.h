@@ -12,13 +12,23 @@ class DispatchScope {
 public:
     DispatchScope();
     ~DispatchScope();
+private:
+    unsigned long long previousBinding;
 };
 bool RequestCleanup();
 bool HandleCleanup(UINT message);
 void TranslateKey(WPARAM key, LPARAM lparam);
 bool ActiveThread();
 bool Dispatching();
-bool TakeUnsupportedOleDrag();
+class OleDragScope {
+public:
+    explicit OleDragScope(bool& rejected);
+    ~OleDragScope();
+    OleDragScope(const OleDragScope&) = delete;
+    OleDragScope& operator=(const OleDragScope&) = delete;
+private:
+    bool* previous;
+};
 void PrepareMessage(HWND hwnd, UINT message, LPARAM lparam, WNDPROC original);
 bool SuppressMessage(UINT message);
 }
